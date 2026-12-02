@@ -3661,10 +3661,6 @@ void ggml_backend_sched_set_moe_cache(
     if (cpu_overlap != -2) config.overlap_cpu_rows = cpu_overlap;
     if (reserve_mib > 0 && !config.reserve_explicit) {
         config.reserve_bytes    = reserve_mib << 20;
-        // port (phase 1): the budget registers session.config.reserve_mb (moe-cache.cu:875),
-        // not reserve_bytes - a reserve set from llama (draft headroom, --fit margin) was
-        // written to the field nobody reads and silently ignored
-        config.reserve_mb       = reserve_mib;
         config.reserve_explicit = 1;
     }
 
