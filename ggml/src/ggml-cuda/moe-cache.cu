@@ -385,7 +385,12 @@ struct moe_cache_config {
     bool enabled = true;
     bool automatic = true;
     int min_devices = 1;
-    size_t budget_mb = 0;
+    // expert split caps the pool: both cards also carry split staging, elided-rescue scratch
+    // and per-size capture pools, and a pool that fills the card leaves none of those a home
+    // (plan phase 1: sustained mixed traffic OOMed at the card limit; the cap frees ~7 GiB per
+    // card; --moe-cache and GGML_CUDA_MOE_CACHE_RESERVE_MB still apply on top)
+    size_t budget_mb = (getenv("GGML_MOE_CACHE_EXPERT_SPLIT") && atoi(getenv("GGML_MOE_CACHE_EXPERT_SPLIT")) != 0)
+        ? 12288 : 0;
     // expert split needs more headroom than the default 3072: the draft context shares this
     // session, split staging lives on both cards, and a capture of a new batch size runs while
     // the expert pool fills the card (plan phase 1 step 4; GGML_CUDA_MOE_CACHE_RESERVE_MB still
