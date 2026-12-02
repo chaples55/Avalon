@@ -1328,6 +1328,15 @@ static int ggml_backend_sched_moe_layer_backend(ggml_backend_sched_t sched, cons
     if (node->op != GGML_OP_MUL_MAT_ID || !node->src[0] || sscanf(node->src[0]->name, "blk.%d.", &layer) != 1) {
         return -1;
     }
+    // port (Phase 1): during a prompt (the ids batch above the hosted-MoE token limit of
+    // 1024, the same gate find_hosted_moe uses) the ring prefetch and prompt staging exist
+    // only on the first GPU's session, so keep every MoE expert product there; experts the
+    // other card caches are read from host RAM like uncached ones, which prompts stream
+    // anyway. Decode (<= 1024 tokens) keeps the layer-device mapping untouched.
+    const struct ggml_tensor * ids = node->src[2];
+    if (ids && ids->ne[1] > 1024) {
+        return 0;
+    }
     const auto it = sched->moe_layer_backend->find(layer);
     return it == sched->moe_layer_backend->end() ? -1 : it->second;
 }
