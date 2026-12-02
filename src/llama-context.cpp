@@ -216,6 +216,22 @@ llama_context::llama_context(
         }
     }
 
+    // port: one line naming the two-GPU layout, visible at -lv 3: mode, layer split, expert split
+    if (model.devices.size() == 2 && params.stage_device != 0) {
+        uint32_t n_l1 = 0;
+        for (uint32_t il = 0; il < model.hparams.n_layer(); ++il) {
+            if (model.dev_layer(il) == model.devices[1].dev) { n_l1++; }
+        }
+        const bool layer_device = getenv("GGML_MOE_CACHE_LAYER_DEVICE") && atoi(getenv("GGML_MOE_CACHE_LAYER_DEVICE")) != 0;
+        const bool expert_split = getenv("GGML_MOE_CACHE_EXPERT_SPLIT") && atoi(getenv("GGML_MOE_CACHE_EXPERT_SPLIT")) != 0;
+        const int32_t cut = stage_b > 0 ? stage_b : (int32_t) (model.hparams.n_layer() - n_l1);
+        LLAMA_LOG_WARN("%s: dual-GPU layout: mode=%s, layers [0,%d) on %s, [%d,%u) on %s, expert_split=%d
+",
+                __func__, stage_b > 0 ? "pipeline-stages" : (layer_device ? "layer-device" : "layer-split"),
+                cut, ggml_backend_dev_name(model.devices[0].dev), cut, model.hparams.n_layer(),
+                ggml_backend_dev_name(model.devices[1].dev), expert_split ? 1 : 0);
+    }
+
     t_start_us = model.t_start_us;
     t_load_us  = model.t_load_us;
 
