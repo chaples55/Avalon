@@ -386,7 +386,12 @@ struct moe_cache_config {
     bool automatic = true;
     int min_devices = 1;
     size_t budget_mb = 0;
-    size_t reserve_mb = 3072;
+    // expert split needs more headroom than the default 3072: the draft context shares this
+    // session, split staging lives on both cards, and a capture of a new batch size runs while
+    // the expert pool fills the card (plan phase 1 step 4; GGML_CUDA_MOE_CACHE_RESERVE_MB still
+    // overrides)
+    size_t reserve_mb = (getenv("GGML_MOE_CACHE_EXPERT_SPLIT") && atoi(getenv("GGML_MOE_CACHE_EXPERT_SPLIT")) != 0)
+        ? 6144 : 3072;
     bool reserve_explicit = false;
     size_t minimum_slab_bytes = moe_cache_slab_bytes_auto_min;
     size_t min_expert_bytes = moe_cache_expert_bytes_pre_ampere_min;
