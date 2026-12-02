@@ -225,8 +225,7 @@ llama_context::llama_context(
         const bool layer_device = getenv("GGML_MOE_CACHE_LAYER_DEVICE") && atoi(getenv("GGML_MOE_CACHE_LAYER_DEVICE")) != 0;
         const bool expert_split = getenv("GGML_MOE_CACHE_EXPERT_SPLIT") && atoi(getenv("GGML_MOE_CACHE_EXPERT_SPLIT")) != 0;
         const int32_t cut = stage_b > 0 ? stage_b : (int32_t) (model.hparams.n_layer() - n_l1);
-        LLAMA_LOG_WARN("%s: dual-GPU layout: mode=%s, layers [0,%d) on %s, [%d,%u) on %s, expert_split=%d
-",
+        LLAMA_LOG_WARN("%s: dual-GPU layout: mode=%s, layers [0,%d) on %s, [%d,%u) on %s, expert_split=%d\n",
                 __func__, stage_b > 0 ? "pipeline-stages" : (layer_device ? "layer-device" : "layer-split"),
                 cut, ggml_backend_dev_name(model.devices[0].dev), cut, model.hparams.n_layer(),
                 ggml_backend_dev_name(model.devices[1].dev), expert_split ? 1 : 0);
