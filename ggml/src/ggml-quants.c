@@ -6367,15 +6367,6 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
             {
                 VALIDATE_ROW_DATA_D_F16_IMPL(block_iq4_nl, data, nb);
             } break;
-        case GGML_TYPE_IQ3_KS:
-            {
-                const block_iq3_ks * q = (const block_iq3_ks *) data;
-                for (size_t i = 0; i < nb; ++i) {
-                    if (!validate_float(q[i].d, i)) {
-                        return false;
-                    }
-                }
-            } break;
         case GGML_TYPE_IQ4_KS:
             {
                 const block_iq4_ks * q = (const block_iq4_ks *) data;
