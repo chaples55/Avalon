@@ -11796,6 +11796,19 @@ void ggml_cuda_moe_split_capture_end(int device, const void * owner) {
     if (!moe_cache_expert_split() || g_split_capture_owner != owner) {
         return;
     }
+    // port (phase 1): retire the previous batch size's split graphs BEFORE instantiating the
+    // new ones - the old peak (old and new live together) overflowed a card the expert pool
+    // fills, and cudaGraphInstantiate ran out of memory (mixed traffic: 4k after 27k)
+    {
+        std::lock_guard<std::mutex> lock(g_hosted_mu);
+        auto & old = g_split_graphs[owner];
+        for (const moe_split_graph & g : old) {
+            ggml_cuda_set_device(g.logical);
+            (void) cudaGraphExecDestroy(g.exec);
+            (void) cudaGraphDestroy(g.graph);
+        }
+        old.clear();
+    }
     std::vector<moe_split_graph> done;
     for (moe_split_graph g : g_split_capturing) {
         ggml_cuda_set_device(g.logical);
@@ -11808,13 +11821,7 @@ void ggml_cuda_moe_split_capture_end(int device, const void * owner) {
     g_split_capture_device = -1;
     {
         std::lock_guard<std::mutex> lock(g_hosted_mu);
-        auto & old = g_split_graphs[owner];
-        for (const moe_split_graph & g : old) {
-            ggml_cuda_set_device(g.logical);
-            (void) cudaGraphExecDestroy(g.exec);
-            (void) cudaGraphDestroy(g.graph);
-        }
-        old = std::move(done);
+        g_split_graphs[owner] = std::move(done);
     }
     ggml_cuda_set_device(device);
 }
