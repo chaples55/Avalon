@@ -12642,7 +12642,13 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
     }
     const int covered = ggml_cuda_moe_block_grouped_xe(ctx, cgraph, i, G, xe, &before, &after, &synced, dump_path ? &hb : nullptr,
         &gstream);
-    GGML_ASSERT(covered > 0 && "a ring prompt MoE block the grouped path does not take");
+    // port fix: with GGML_MOE_CACHE_LAYER_DEVICE the scheduler still hosts a prompt's MoE blocks
+    // although every expert is already resident (nothing lies inside the ring arena), so the
+    // grouped path covers 0 of them. The upstream caller (ggml-cuda.cu:8560) already handles
+    // covered <= 0 with ggml_cuda_moe_block_grouped_host; let that fallback run instead of aborting.
+    if (covered <= 0) {
+        return 0;
+    }
     if (two_streams && n_groups > 0) {
         // the block's last done event again on its stream, after the join: it covers both streams (moe_ring_drain, the
         // next block's first waits); the copies that already wait for the first record keep it
