@@ -1007,7 +1007,12 @@ int ggml_cuda_moe_block_grouped_host(ggml_backend_cuda_context & ctx, const ggml
         }
     }
     const int covered = moe_block_grouped_impl(ctx, cgraph, i, &dw[0], &dw[1], &dw[2], xe);
-    GGML_ASSERT(covered > 0 && "a hosted prompt MoE block the grouped path does not take");
+    // port (phase 1): an expert-split block the grouped path cannot take has a valid slower
+    // route - the hosted block path, whose dispatcher knows both cards' caches - so give the
+    // caller its covered=0 back instead of aborting the prompt
+    if (covered <= 0) {
+        return 0;
+    }
     return covered;
 }
 
