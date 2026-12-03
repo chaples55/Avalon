@@ -3230,6 +3230,15 @@ static void ggml_cuda_mul_mat_id_sum(ggml_backend_cuda_context & ctx, ggml_tenso
 }
 
 static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
+    // rocBLAS loads a Tensile code object on the first gemm of a new shape, via hipModuleLoadData.
+    // Two threads doing that at once deadlock: one holds the loader lock inside hsa_executable_freeze
+    // while its blit waits, and the other blocks on the same lock. The TP ranks submit together.
+    // The exchange waits on the host and must not hold the lock, or the peer could not publish.
+    static std::recursive_mutex module_mu;
+    std::unique_lock<std::recursive_mutex> module_lock(module_mu, std::defer_lock);
+    if (dst->op != GGML_OP_TP_ADD_PEER) {
+        module_lock.lock();
+    }
     switch (dst->op) {
         case GGML_OP_ARGMAX:
             ggml_cuda_argmax(ctx, dst);
@@ -4207,6 +4216,11 @@ static bool ggml_cuda_graph_check_compability(ggml_backend_cuda_context & ctx, g
 
         if (ggml_cuda_is_view_or_noop(node)) {
             continue;
+        }
+
+        if (node->op == GGML_OP_TP_ADD_PEER) {
+            // the exchange waits on the host, which a captured graph cannot do
+            return false;
         }
 
         // [TAG_MUL_MAT_ID_CUDA_GRAPHS]

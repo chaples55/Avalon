@@ -2862,12 +2862,12 @@ extern "C" {
             struct ggml_tensor     * tok_pos,
             int32_t                  kpool,
             int32_t                  ncols);
-// tensor-parallel decode exchange: dst = self + peer's partial, over mapped coherent host slots
-// slots layout: [2][n_max][n_embd+1] F32; row = (seq, payload); op_params[0] = self rank index
+// tensor-parallel exchange: dst = self + the peer rank's partial of the same op instance (rank 0 or 1). The backend
+// owns the exchange memory (ggml_backend_cuda_tp_init); both ranks must run the same sequence of these ops
 GGML_API struct ggml_tensor * ggml_tp_add_peer(
         struct ggml_context * ctx,
         struct ggml_tensor  * self,
-        struct ggml_tensor  * slots);
+        int                   rank);
 
 
     // the k-pool layout of one sequence whose positions are contiguous, from the positions of its cells (the tables

@@ -350,7 +350,8 @@ private:
     std::mutex               tp_mtx;
     std::condition_variable  tp_cv;
     bool                     tp_have  = false;
-    bool                     tp_done  = false;
+    bool                     tp_finished = false;   // rank 1 has returned from this ubatch
+    bool                     tp_ok       = false;   // ... and succeeded
     bool                     tp_quit  = false;
     bool                     tp_first = true;
     const llama_ubatch *     tp_ub    = nullptr;

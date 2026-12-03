@@ -28,9 +28,7 @@
 #include <string>
 #include <unordered_map>
 extern "C" void llama_tp_set_rank(int r);
-extern "C" float llama_tp_slots_seq(int rank);
-extern "C" float llama_tp_slots_payload(int rank, int parity);
-extern "C" long long llama_tp_slots_nonzero(void);
+extern "C" void llama_tp_check(void);
 
 
 static bool g_tp_child_built = false;   // recursion guard: the rank-1 child ctx must not build i
@@ -605,13 +603,8 @@ llama_context::llama_context(
         if (tp_on) {
             llama_tp_set_rank(0);   // this thread builds rank 0's graphs (post_load no longer stamps it)
         }
-        fprintf(stderr, "TPPROBE tp_on=%d child=%d stage_b=%d sd=%d ct=%d dev=%zu\n",
-                (int) tp_on, (int) g_tp_child_built, (int) stage_b, (int) params.stage_device,
-                (int) params.ctx_type, model.devices.size());
-        fflush(stderr);
         if (tp_on && params.tp_child == 0 && stage_b == 0 && params.stage_device < 0 &&
                 params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && true) {
-            fprintf(stderr, "TPBODY entered\n"); fflush(stderr);
             llama_context_params pr = params_orig;
             pr.tp_child     = 1;
             pr.n_batch      = params.n_batch;
@@ -656,7 +649,6 @@ llama_context::llama_context(
             }
             if (!dev1) {
 
-                fprintf(stderr, "TPBODY nodev1\n"); fflush(stderr);
                 LLAMA_LOG_ERROR("%s: tensor-parallel: no second GPU found\n", __func__);
             } else {
                 llama_model_params mp1 = llama_model_default_params();
@@ -666,7 +658,6 @@ llama_context::llama_context(
                 mp1.devices   = tp_devs;
                 mp1.tensor_buft_overrides = llama_tp_buft_overrides();
                 mp1.tp_rank   = 1;
-                fprintf(stderr, "TPBODY loading rank1\n"); fflush(stderr);
                 mp1.tp_nranks = 2;
                 if (!g_tp_rank1_model) {
                     try {
@@ -690,7 +681,12 @@ llama_context::llama_context(
                         llama_tp_set_rank(0);
                     }
                     tp_rank1 = g_tp_rank1_ctx.get();
-                    fprintf(stderr, "TPBODY rank1ctx=%p\n", (void *) tp_rank1); fflush(stderr);
+                    // slot reuse edits the cache (seq_rm / seq_add) through this context's memory.
+                    // rank 1 has its own cache; without the same edits its cells drift and a later
+                    // batch fails to prepare (llama_memory_stage_pair forwards every sequence op)
+                    if (tp_rank1->get_memory()) {
+                        memory.reset(new llama_memory_stage_pair(std::move(memory), tp_rank1->get_memory()));
+                    }
                 }
             }
         }
@@ -1414,6 +1410,7 @@ void llama_context::synchronize() {
     ggml_backend_sched_synchronize(sched.get());
     if (tp_rank1) {
         tp_rank1->synchronize();
+        llama_tp_check();
     }
 
     // FIXME: if multiple single tokens are evaluated without a synchronization,
@@ -3242,7 +3239,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                             const bool ok = tp_rank1->process_ubatch(ub, ctx_type_to_graph_type(cparams.ctx_type), m1.get(), st1);
                             m1.reset();
                             lk.lock();
-                            tp_done = ok;
+                            tp_ok       = ok;
+                            tp_finished = true;
                             tp_cv.notify_all();
                         }
                     });
@@ -3252,40 +3250,34 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                     tp_first = false;
                 }
                 mctx1 = tp_rank1->memory->init_batch(*balloc, n_ubatch_cur, embd_all);
-                if (!mctx1) {
+                if (!mctx1 || llama_memory_status_is_fail(mctx1->get_status())) {
                     LLAMA_LOG_ERROR("%s: tensor-parallel: rank 1 memory context failed\n", __func__);
                     return -4;
                 }
                 {
                     std::lock_guard<std::mutex> lk(tp_mtx);
-                    fprintf(stderr, "TPHOOK in\n"); fflush(stderr);
-                static int neq = 0;
-                if (neq < 40) { ++neq; fprintf(stderr, "TPENQ #%d ntok=%d\n", neq, (int) ubatch.n_tokens); fflush(stderr); }
-                tp_ub         = &ubatch;
+                    tp_ub         = &ubatch;
                     tp_m1_worker  = std::move(mctx1);
+                    // rank 1 never runs decode(), which sets n_outputs: without it rank 1 crops the last layer to zero
+                    // rows and skips that layer's FFN exchange, which rank 0 then waits for
+                    tp_rank1->n_outputs = n_outputs;
+                    static const bool trace = getenv("LLAMA_TP_TRACE") && atoi(getenv("LLAMA_TP_TRACE")) != 0;
+                    if (trace) {
+                        fprintf(stderr, "tp trace: ubatch of %u tokens, %d outputs\n", ubatch.n_tokens, n_outputs);
+                    }
                     tp_have       = true;
-                    tp_done       = false;
+                    tp_finished   = false;
+                    tp_ok         = false;
                 }
                 tp_cv.notify_all();
             }
 
             res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
 
-            static int nh = 0;
-            if (nh < 3) { ++nh; fprintf(stderr, "TPDEC tp_rank1=%p\n", (void *) tp_rank1); fflush(stderr); }
             if (tp_rank1) {
                 std::unique_lock<std::mutex> lk(tp_mtx);
-                tp_cv.wait(lk, [this]() { return tp_done; });
-                static int nd = 0;
-                if (nd < 30) {
-                    ++nd;
-                    fprintf(stderr, "TPSEQ #%d r0=%g r1=%g p0=%g p1=%g nz=%lld\n", nd,
-                            (double) llama_tp_slots_seq(0), (double) llama_tp_slots_seq(1),
-                            (double) llama_tp_slots_payload(0, 1), (double) llama_tp_slots_payload(1, 1),
-                            (long long) llama_tp_slots_nonzero());
-                    fflush(stderr);
-                }
-                if (!tp_done) {
+                tp_cv.wait(lk, [this]() { return tp_finished; });
+                if (!tp_ok) {
                     LLAMA_LOG_ERROR("%s: tensor-parallel rank 1 failed\n", __func__);
                     return -4;
                 }

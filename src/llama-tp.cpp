@@ -62,14 +62,21 @@ bool ends_with(const std::string & s, const char * suf) {
     return s.size() >= n && s.compare(s.size() - n, n, suf) == 0;
 }
 
-// v-head blocks owned by this rank, in units of `per_head` elements per v-head
-// (S for row/column blocks of state-sized data, 1 for per-head scalars)
-// each group carries one q/k head and V/K v-heads; a rank owns a contiguous block of
-// groups, so the v-head ranges it needs are contiguous as well
+// v-heads owned by this rank, in units of `per_head` elements per v-head
+// (S for row/column blocks of state-sized data, 1 for per-head scalars).
+// A v-head H reads k-head H % K (the GDN kernel). This rank holds k-heads [kb, kb+own),
+// so it holds every v-head with that remainder: the V/K ranges j*K + kb, in that order.
+// Local v-head h then reads local k-head h % own, which is what the kernel does after
+// the head count is halved.
 std::vector<Range> v_head_ranges(const Geometry & g, int64_t per_head) {
-    const int64_t G   = g.V / g.K;        // v-heads per group
-    const int64_t own = g.K / g.nr;       // groups owned by this rank
-    return { { g.rank * own * G * per_head, own * G * per_head } };
+    const int64_t G   = g.V / g.K;        // v-heads per k-head
+    const int64_t own = g.K / g.nr;
+    const int64_t kb  = g.rank * own;
+    std::vector<Range> v;
+    for (int64_t j = 0; j < G; ++j) {
+        v.push_back({ (j * g.K + kb) * per_head, own * per_head });
+    }
+    return v;
 }
 
 std::vector<Range> qkv_rows(const Geometry & g) {
@@ -78,8 +85,10 @@ std::vector<Range> qkv_rows(const Geometry & g) {
     std::vector<Range> r;
     r.push_back({ kb * g.S, own * g.S });                       // q rows
     r.push_back({ g.K * g.S + kb * g.S, own * g.S });           // k rows
-    const auto v = v_head_ranges(g, g.S);                       // v rows (contiguous)
-    r.push_back({ 2 * g.K * g.S + v[0].begin, v[0].count });
+    const int64_t v0 = 2 * g.K * g.S;
+    for (const auto & x : v_head_ranges(g, g.S)) {              // v rows, strided by k-head
+        r.push_back({ v0 + x.begin, x.count });
+    }
     return r;
 }
 
@@ -210,7 +219,6 @@ void apply_cols(const std::string & name, ggml_tensor * t, const llama_model_loa
     ml.files[w.idx]->seek(w.offs, SEEK_SET);
     ml.files[w.idx]->read_raw_unsafe(full.data(), full_bytes);
     const uint8_t * fsrc = full.data();
-    fprintf(stderr, "Tpc: gather %s dst %ld\n", name.c_str(), (long) dst_bytes);
     std::vector<uint8_t> dst(dst_bytes);
     const int64_t rb_dst = total / blk * ts;
     for (int64_t i = 0; i < ne1; ++i) {
@@ -222,13 +230,11 @@ void apply_cols(const std::string & name, ggml_tensor * t, const llama_model_loa
             d0 += r.count / blk * ts;
         }
     }
-    fprintf(stderr, "Tpc: alloc %s\n", name.c_str());
     ggml_backend_buffer_t nb = alloc_private(t, dst_bytes);
     if (!nb) {
         err = "tp: alloc failed for " + name;
         return;
     }
-    fprintf(stderr, "Tpc: detach %s\n", name.c_str());
     detach_into(t, nb, dst.data(), dst_bytes);
     t->ne[0] = total;
     fix_nb(t);
@@ -269,7 +275,11 @@ bool localize(llama_hparams & hp, int nr, std::string & err) {
 
 bool llama_tp_post_load(llama_model_base & model, llama_model_loader & ml,
                         int rank, int nranks, std::string & err) {
-    if (getenv("LLAMA_TP_NO_SLICE")) { return true; }
+    // still exchange: NO_SLICE is a bisect (both ranks hold full weights, the sum should double)
+    if (getenv("LLAMA_TP_NO_SLICE")) {
+        g_tp_nranks = nranks;
+        return true;
+    }
     if (nranks <= 1 || rank < 0 || rank >= nranks) {
         err = "tp: invalid rank";
         return false;
@@ -391,100 +401,45 @@ bool llama_tp_post_load(llama_model_base & model, llama_model_loader & ml,
     return localize(hp, nranks, err);
 }
 
-// ---- T3: exchange slots ----
-static void * g_slots_ptr = nullptr;
-static size_t g_slots_bytes = 0;
-static ggml_backend_buffer_t g_slots_buf  = nullptr;
-static const int TP_NMAX = 1024;
-
-static void tp_slots_init(int64_t n_embd) {
-    if (g_slots_buf) {
-        GGML_ASSERT(g_slots_bytes == (size_t) 4 * TP_NMAX * (n_embd + 1) * sizeof(float));
-        return;
-    }
-    g_slots_bytes = (size_t) 4 * TP_NMAX * (n_embd + 1) * sizeof(float);
-    // pinned host memory via the GPU's host buffer type: the scheduler hands the UVA pointer
-    // straight to kernels (coherent both ways) instead of uploading a private device copy
-    // the CUDA/HIP backend exports its host buffer type directly: pinned coherent memory
-    // that the scheduler passes straight to kernels under UVA (no device copy)
-    ggml_backend_buffer_type_t host_buft = ggml_backend_cuda_host_buffer_type();
-    if (!host_buft) {
-        GGML_ABORT("tp: no GPU host buffer type");
-    }
-    g_slots_buf = ggml_backend_buft_alloc_buffer(host_buft, g_slots_bytes);
-    if (!g_slots_buf) {
-        GGML_ABORT("tp: cuda host buffer alloc failed");
-    }
-    g_slots_ptr = ggml_backend_buffer_get_base(g_slots_buf);
-    memset(g_slots_ptr, 0, g_slots_bytes);
-}
+// ---- T3: exchange (the memory belongs to the CUDA/HIP backend, ggml_backend_cuda_tp_*) ----
+static const int TP_NMAX = 1024;   // rows per exchange round; larger batches go in rounds of this size
 
 ggml_tensor * llama_tp_wrap(struct ggml_context * ctx, struct ggml_tensor * cur, int64_t n_tokens) {
-    static int nw = 0;
-    if (nw < 100000) {
-        ++nw;
-        fprintf(stderr, "TPWRAP rank=%d nr=%d ntok=%ld cur=[%ld,%ld]\n", g_tp_rank, g_tp_nranks,
-                (long) n_tokens, (long) cur->ne[0], (long) cur->ne[1]); fflush(stderr);
-    }
+    GGML_UNUSED(n_tokens);
     if (g_tp_rank < 0 || g_tp_nranks != 2) {
         return cur;
     }
-    static const int64_t tp_max = getenv("LLAMA_TP_MAX_EXCHANGE") ? atoi(getenv("LLAMA_TP_MAX_EXCHANGE")) : 16;
-    if (n_tokens > tp_max || n_tokens > TP_NMAX) {
-        return cur;
-    }
-    static const bool no_sum = getenv("LLAMA_TP_NO_SUM") != nullptr;
+    // LLAMA_TP_NO_SUM=1 (bisect only): each rank keeps its own partial
+    static const bool no_sum = getenv("LLAMA_TP_NO_SUM") && atoi(getenv("LLAMA_TP_NO_SUM")) != 0;
     if (no_sum) {
         return cur;
     }
-    tp_slots_init(cur->ne[0]);
-
-    struct ggml_tensor * slots = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, cur->ne[0] + 1, 4 * TP_NMAX);
-    if (ggml_backend_tensor_alloc(g_slots_buf, slots, g_slots_ptr) != GGML_STATUS_SUCCESS) {
-        GGML_ABORT("tp: slots tensor alloc failed");
+    if (!ggml_backend_cuda_tp_init(cur->ne[0], TP_NMAX)) {
+        GGML_ABORT("tp: the exchange memory could not be allocated (or n_embd changed)");
     }
+    if (!ggml_is_contiguous(cur)) {
+        cur = ggml_cont(ctx, cur);
+    }
+    // LLAMA_TP_TRACE=1: one line per exchange op built - the two ranks must build the same sequence of row counts
+    static const bool trace = getenv("LLAMA_TP_TRACE") && atoi(getenv("LLAMA_TP_TRACE")) != 0;
+    if (trace) {
+        fprintf(stderr, "tp trace: rank %d builds an exchange of %lld rows (%s)\n", g_tp_rank, (long long) ggml_nrows(cur),
+                cur->name);
+    }
+    return ggml_tp_add_peer(ctx, cur, g_tp_rank);
+}
 
-    static int np = 0;
-    if (np < 6) { ++np; fprintf(stderr, "TPPTR t=%p g=%p bytes=%zu\n", (void *) slots->data, g_slots_ptr, g_slots_bytes); fflush(stderr); }
-    struct ggml_tensor * r = ggml_tp_add_peer(ctx, cur, slots);
-    r->op_params[0] = g_tp_rank;
-    return r;
+extern "C" void llama_tp_check(void) {
+    char msg[256];
+    if (!ggml_backend_cuda_tp_check(msg, sizeof(msg))) {
+        GGML_ABORT("%s", msg);
+    }
 }
 
 static std::string g_tp_model_path;
 extern "C" void llama_tp_set_model_path(const char * path) { g_tp_model_path = path ? path : ""; }
 
-extern "C" void * llama_tp_slots_ptr(void) { return g_slots_ptr; }
-extern "C" long llama_tp_slots_stride(void) { return (long) (g_slots_bytes / (sizeof(float) * 4 * TP_NMAX)); }
-extern "C" long llama_tp_slots_nmax(void) { return (long) TP_NMAX; }
-
-extern "C" float llama_tp_slots_seq(int rank) {
-    if (!g_slots_ptr) {
-        return -1.0f;
-    }
-    long st = (long) (g_slots_bytes / (sizeof(float) * 4 * TP_NMAX));
-    return ((volatile float *) g_slots_ptr)[((long) rank * TP_NMAX + 0) * st];
-}
-
-extern "C" float llama_tp_slots_payload(int rank, int parity) {
-    if (!g_slots_ptr) {
-        return -1.0f;
-    }
-    long st = (long) (g_slots_bytes / (sizeof(float) * 4 * TP_NMAX));
-    return ((volatile float *) g_slots_ptr)[(((long) rank * 2 + parity) * TP_NMAX + 0) * st + 1];
-}
-
-extern "C" long long llama_tp_slots_nonzero(void) {
-    volatile float * sl = (volatile float *) g_slots_ptr;
-    long long n = 0;
-    long total = (long) (g_slots_bytes / sizeof(float));
-    for (long i = 0; i < total; ++i) {
-        if (sl[i] != 0.0f) {
-            ++n;
-        }
-    }
-    return n;
-}
+extern "C" unsigned llama_tp_seq(int rank) { return ggml_backend_cuda_tp_seq(rank, 0); }
 extern "C" const char * llama_tp_model_path(void) {
     if (g_tp_model_path.empty()) {
         const char * env = getenv("LLAMA_TP_MODEL");
@@ -521,7 +476,5 @@ extern "C" const llama_model_tensor_buft_override * llama_tp_buft_overrides(void
 }
 
 extern "C" void llama_tp_slots_reset(void) {
-    if (g_slots_ptr) {
-        memset(g_slots_ptr, 0, g_slots_bytes);
-    }
+    ggml_backend_cuda_tp_reset();
 }

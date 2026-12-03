@@ -530,11 +530,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
         int           il) {
     const int64_t hc = hparams.dsv4_hc_mult;
     const int64_t nt = residual->ne[2];
-    fprintf(stderr, "HCCOMB rank=%d il=%d residual=[%ld,%ld,%ld] block=[%ld,%ld,%ld]\n",
-            llama_tp_get_rank(), il,
-            (long) residual->ne[0], (long) residual->ne[1], (long) residual->ne[2],
-            (long) block_out->ne[0], (long) block_out->ne[1], (long) block_out->ne[2]);
-    fflush(stderr);
 
     // 2*sigmoid centres the scatter weights on 1, so a zero injection is a plain residual add
     ggml_tensor * w = ggml_sigmoid(ctx0, ggml_scale(ctx0, inject, 1.0f / (float) hc));
@@ -820,7 +815,6 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
 llama_model_qwen4exp::graph_mtp::graph_mtp(const llama_model & model, const llm_graph_params & params) :
     graph(model, params, no_build{}) {
     tp_draft = true;   // MTP draft graph: no cross-rank exchange until T5
-    fprintf(stderr, "MTPCTOR this=%p tp_draft=%d\n", (void *) this, (int) tp_draft); fflush(stderr);
     GGML_ASSERT(hparams.n_layer_nextn == 1 && "qwen4exp MTP has a single block");
     ASSERT_EMBD_OR_TOKEN(ubatch);
 
@@ -955,7 +949,6 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llama_model & model, const llm_
         return;
     }
 
-    fprintf(stderr, "MTPATTN rank=%d tp_draft=%d cur=[%ld,%ld]\n", llama_tp_get_rank(), (int) tp_draft, (long) cur->ne[0], (long) cur->ne[1]); fflush(stderr);
     cur    = tp_draft ? build_layer_attn(inp_hyb->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, sections, il)
                       : llama_tp_wrap(ctx0, build_layer_attn(inp_hyb->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, sections, il), ubatch.n_tokens);
     res_hc = build_hc_combine(res_hc, cur, inject, il);
@@ -2235,7 +2228,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
     // block output is just the sliced shared expert. T4 will partition experts by id across ranks.
     // NOTE: this model has a shared expert in every layer; rank 1 without one would diverge - the
     // exchange below would then add rank 0's full block output onto an un-advanced hidden.
-    if (llama_tp_get_rank() == 1 && !tp_draft) {
+    // LLAMA_TP_BOTH_FFN=1 (bisect): rank 1 also runs the routed experts, so a no-slice
+    // run sums two full block outputs. The real path leaves routed experts on rank 0.
+    static const bool both_ffn = getenv("LLAMA_TP_BOTH_FFN") && atoi(getenv("LLAMA_TP_BOTH_FFN")) != 0;
+    if (llama_tp_get_rank() == 1 && !tp_draft && !both_ffn) {
         if (ffn_shexp) {
             cur = ffn_shexp;
         }

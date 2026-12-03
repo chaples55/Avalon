@@ -54,6 +54,12 @@ GGML_BACKEND_API ggml_backend_reg_t ggml_backend_cuda_reg(void);
 extern "C" {
 #endif
 GGML_API void * ggml_cuda_host_alloc_mapped(size_t size);
+// tensor-parallel exchange memory (GGML_OP_TP_ADD_PEER): pinned, mapped, coherent host memory shared by every device of
+// the process. init once before the first graph that exchanges; reset only while no exchange runs; check after a sync
+GGML_BACKEND_API bool     ggml_backend_cuda_tp_init(int64_t n_embd, int64_t n_max);
+GGML_BACKEND_API void     ggml_backend_cuda_tp_reset(void);
+GGML_BACKEND_API bool     ggml_backend_cuda_tp_check(char * msg, size_t n);
+GGML_BACKEND_API uint32_t ggml_backend_cuda_tp_seq(int rank, int row);
 #ifdef __cplusplus
 }
 #endif
