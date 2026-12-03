@@ -342,8 +342,8 @@ private:
     std::unique_ptr<llama_context> stage_first;
     // tensor-parallel decode (LLAMA_TP=1, plan T1): rank 1, a child context over all layers on the
     // second device, run in lockstep by decode(). Slicing (T2) and exchange (T3) land on top.
-    std::unique_ptr<llama_model> tp_model1;
-    std::unique_ptr<llama_context> tp_rank1;
+    llama_model * tp_model1 = nullptr;    // owned by process-global g_tp_rank1_owned below
+    llama_context * tp_rank1 = nullptr;   // shared rank-1 ctx, constructed once per process
     // concurrent rank-1 execution (plan T3): the exchange kernels rendezvous mid-graph, so
     // both ranks' ubatches must run at the same time
     std::thread              tp_thread;

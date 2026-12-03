@@ -450,6 +450,9 @@ extern "C" {
         int32_t stage_il0;
         int32_t stage_il1;
         int32_t stage_device;
+
+        // internal: tensor-parallel child context marker, set by llama_context itself
+        int32_t tp_child;
     };
 
     struct llama_model_tensor_override {

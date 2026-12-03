@@ -2061,9 +2061,17 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     // tensor-parallel (plan T2): slice the loaded tensors down to this rank, then localize the hparams
-    if (params.tp_rank >= 0 && arch == LLM_ARCH_QWEN4EXP) {
+    int tp_rank_p   = params.tp_rank;
+    int tp_nranks_p = params.tp_nranks;
+    if (tp_rank_p < 0 && getenv("LLAMA_TP") && atoi(getenv("LLAMA_TP")) != 0) {
+        // the primary model is rank 0: the flag reaches it through the environment,
+        // since model_params are assembled by the common path without TP plumbing
+        tp_rank_p   = 0;
+        tp_nranks_p = 2;
+    }
+    if (tp_rank_p >= 0 && arch == LLM_ARCH_QWEN4EXP) {
         std::string tp_err;
-        if (!llama_tp_post_load(*this, ml, params.tp_rank, params.tp_nranks, tp_err)) {
+        if (!llama_tp_post_load(*this, ml, tp_rank_p, tp_nranks_p, tp_err)) {
             throw std::runtime_error(format("tensor-parallel load failed: %s", tp_err.c_str()));
         }
         LLAMA_LOG_INFO("%s: tensor-parallel: rank %d of %d - heads %u/%u, gdn %u/%u, shexp %u\n",
