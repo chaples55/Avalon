@@ -1,109 +1,74 @@
-// tensor-parallel decode (plan T2) - see TP-DESIGN.md for the slice spec (transcribed from
-// Strata-rdna3 src/core/tp.cpp) and the load-order architecture.
+// llama-tp.cpp — tensor-parallel weight slicing for qwen4exp (plan T2).
 //
-// Two-model design: each model instance loads with params.tp_rank = r. Rank-local hparams make
-// the arch tensor shapes rank-local; the weight metadata is transformed to match. Contiguous
-// slice families are re-pointed at their byte range in the pack; multi-segment (qkv/conv/gate)
-// and column-slice families (out/ssm_out/down_shexp, 1-D vectors) load a contiguous block and
-// are gathered into place after load_all_data.
-
+// The pack loads exactly as in single-GPU production: full metadata tensors, mmap views
+// intact, the loader's buffer-span logic untouched. AFTER load_all_data we slice in place:
+// contiguous row slices become pointer surgery on the mapping view (zero copy), and
+// multi-segment / column families are gathered into a private buffer detached from the
+// mapping. Finally the hparams are localized so the graph and KV cache see rank-local
+// geometry. Routed experts, router, hc_*, norms, indexer and PLE stay full (replicated).
 #include "llama-tp.h"
-#include "llama-impl.h"
+
+#include "llama-model.h"
 #include "llama-model-loader.h"
+#include "llama-hparams.h"
 
 #include "ggml.h"
+#include "ggml-backend.h"
 
 #include <cstdio>
 #include <cstring>
-#include <map>
+#include <string>
 #include <vector>
 
 namespace {
 
-struct Range { int64_t begin; int64_t count; };
+enum Mode { NONE, ROWS, COLS };
+
+struct Range {
+    int64_t begin;   // elements along the sliced axis in the FULL tensor
+    int64_t count;
+};
 
 struct Geometry {
-    int64_t K, V, S;    // ssm k-heads, v-heads, state size (full)
-    int64_t H, HK, HD;  // attn heads, kv heads, head dim (full)
-    int64_t FF;         // shared-expert FFN (full)
-    int64_t kb, ke;     // this rank's k-head range
-    int     rank;
-    int     nranks;
+    int64_t rank;
+    int64_t nr;
+    int64_t K;       // full SSM group count
+    int64_t V;       // full SSM v-head count (dt_rank)
+    int64_t S;       // SSM state size
+    int64_t H;       // full attention heads (per layer)
+    int64_t HK;      // full kv heads (per layer)
+    int64_t HD;      // head dim (per layer)
+    int64_t FF;      // full shared-expert FFN size
 };
-
-Geometry make_geometry(const llama_hparams & hp, int rank, int nranks, uint32_t il) {
-    // hparams are already rank-local (halved): reconstruct the full counts
-    Geometry g;
-    g.K  = hp.ssm_n_group  * nranks;
-    g.V  = hp.ssm_dt_rank  * nranks;
-    g.S  = hp.ssm_d_state;
-    g.H  = hp.n_head(il)    * nranks;
-    g.HK = hp.n_head_kv(il) * nranks;
-    g.HD = hp.n_embd_head_k(il);
-    g.FF = (hp.n_ff_shexp ? hp.n_ff_shexp : hp.n_ff(il)) * nranks;
-    g.kb = rank * g.K / nranks;
-    g.ke = (rank + 1) * g.K / nranks;
-    g.rank = rank;
-    g.nranks = nranks;
-    return g;
-}
-
-// the rank's v-head ranges: per v-per-k group, the v-heads reading this rank's k-heads
-std::vector<Range> v_heads(const Geometry & g) {
-    std::vector<Range> v;
-    for (int64_t j = 0; j < g.V / g.K; ++j) {
-        v.push_back({ j * g.K + g.kb, g.ke - g.kb });
-    }
-    return v;
-}
-
-std::vector<Range> scale(const std::vector<Range> & r, int64_t per) {
-    std::vector<Range> o;
-    for (const auto & x : r) {
-        o.push_back({ x.begin * per, x.count * per });
-    }
-    return o;
-}
-
-// GDN q|k|v packed rows: [q: K*S][k: K*S][v: V*S]
-std::vector<Range> qkv_rows(const Geometry & g) {
-    std::vector<Range> r;
-    r.push_back({ g.kb * g.S, (g.ke - g.kb) * g.S });
-    r.push_back({ g.K * g.S + g.kb * g.S, (g.ke - g.kb) * g.S });
-    for (const auto & vh : v_heads(g)) {
-        r.push_back({ 2 * g.K * g.S + vh.begin * g.S, vh.count * g.S });
-    }
-    return r;
-}
-
-enum Mode { ROWS, COLS };
-
-struct Plan {
-    Mode    mode;
-    int64_t orig_offs;   // file offset of the FULL tensor
-    int64_t full_bytes;  // bytes of the FULL tensor
-    int64_t rb_full;     // row bytes of the full tensor
-    int64_t rb_dst;      // row bytes of the slice tensor
-    std::vector<Range> ranges;
-};
-
-std::map<std::string, Plan> g_plans;
 
 int64_t row_bytes_of(const ggml_tensor * t) {
-    const int64_t blck = ggml_blck_size(t->type);
-    return t->ne[0] / blck * ggml_type_size(t->type);
+    return ggml_row_size(t->type, t->ne[0]);
 }
 
-bool merge_contiguous(const std::vector<Range> & r, Range * out) {
-    Range c = r[0];
-    for (size_t i = 1; i < r.size(); ++i) {
-        if (r[i].begin != c.begin + c.count) {
-            return false;
-        }
-        c.count += r[i].count;
-    }
-    *out = c;
-    return true;
+bool ends_with(const std::string & s, const char * suf) {
+    const size_t n = strlen(suf);
+    return s.size() >= n && s.compare(s.size() - n, n, suf) == 0;
+}
+
+// v-head blocks owned by this rank, in units of `per_head` elements per v-head
+// (S for row/column blocks of state-sized data, 1 for per-head scalars)
+// each group carries one q/k head and V/K v-heads; a rank owns a contiguous block of
+// groups, so the v-head ranges it needs are contiguous as well
+std::vector<Range> v_head_ranges(const Geometry & g, int64_t per_head) {
+    const int64_t G   = g.V / g.K;        // v-heads per group
+    const int64_t own = g.K / g.nr;       // groups owned by this rank
+    return { { g.rank * own * G * per_head, own * G * per_head } };
+}
+
+std::vector<Range> qkv_rows(const Geometry & g) {
+    const int64_t own = g.K / g.nr;
+    const int64_t kb = g.rank * own;
+    std::vector<Range> r;
+    r.push_back({ kb * g.S, own * g.S });                       // q rows
+    r.push_back({ g.K * g.S + kb * g.S, own * g.S });           // k rows
+    const auto v = v_head_ranges(g, g.S);                       // v rows (contiguous)
+    r.push_back({ 2 * g.K * g.S + v[0].begin, v[0].count });
+    return r;
 }
 
 int64_t total_count(const std::vector<Range> & r) {
@@ -114,180 +79,271 @@ int64_t total_count(const std::vector<Range> & r) {
     return n;
 }
 
-// classify a "blk.N.<attr>" tensor; returns the slice ranges on the sliced axis (empty =
-// replicated). ROWS slices ne1, COLS slices ne0 (1-D tensors slice ne0 as COLS too)
-std::vector<Range> family_ranges(const std::string & name, bool is_gdn,
-                                 const Geometry & g, Mode * mode) {
-    auto ends = [&](const char * s) {
-        const size_t n = strlen(s);
-        return name.size() >= n && name.compare(name.size() - n, n, s) == 0;
-    };
+// classify a weight. mode != NONE means the tensor must be sliced; full_axis is the
+// expected FULL length along the sliced axis (validated against the loaded tensor).
+std::vector<Range> ranges_for(const std::string & name, const Geometry & g, Mode & mode, int64_t & full_axis) {
+    const int64_t own_h  = g.H  / g.nr;
+    const int64_t own_hk = g.HK / g.nr;
 
-    if (is_gdn) {
-        if (ends("attn_qkv.weight"))   { *mode = ROWS; return qkv_rows(g); }
-        if (ends("attn_gate.weight"))  { *mode = ROWS; return scale(v_heads(g), g.S); }
-        if (ends("ssm_conv1d.weight")) { *mode = ROWS; return qkv_rows(g); }
-        if (ends("ssm_alpha.weight"))  { *mode = ROWS; return v_heads(g); }
-        if (ends("ssm_beta.weight"))   { *mode = ROWS; return v_heads(g); }
-        if (ends("ssm_dt.bias"))       { *mode = COLS; return v_heads(g); }
-        if (ends("ssm_a"))             { *mode = COLS; return v_heads(g); }
-        if (ends("ssm_out.weight"))    { *mode = COLS; return scale(v_heads(g), g.S); }
-        return {};   // GDN norms, PLE, hc_*: replicated
+    if (ends_with(name, "attn_qkv.weight") || ends_with(name, "ssm_conv1d.weight")) {
+        mode = ROWS; full_axis = 2 * g.K * g.S + g.V * g.S; return qkv_rows(g);
     }
-
-    if (ends("attn_q.weight"))     { *mode = ROWS; return { { g.rank * (g.H/2) * g.HD * 2, (g.H/2) * g.HD * 2 } }; }
-    if (ends("attn_k.weight"))     { *mode = ROWS; return { { g.rank * (g.HK/2) * g.HD,    (g.HK/2) * g.HD } }; }
-    if (ends("attn_v.weight"))     { *mode = ROWS; return { { g.rank * (g.HK/2) * g.HD,    (g.HK/2) * g.HD } }; }
-    if (ends("attn_output.weight")) { *mode = COLS; return { { g.rank * (g.H/2) * g.HD,    (g.H/2) * g.HD } }; }
-    if (ends("ffn_gate_shexp.weight")) { *mode = ROWS; return { { g.rank * g.FF/2, g.FF/2 } }; }
-    if (ends("ffn_up_shexp.weight"))   { *mode = ROWS; return { { g.rank * g.FF/2, g.FF/2 } }; }
-    if (ends("ffn_down_shexp.weight")) { *mode = COLS; return { { g.rank * g.FF/2, g.FF/2 } }; }
-    return {};   // norms, router, indexer, hc_*: replicated; *_exps: host-cached
+    if (ends_with(name, "attn_gate.weight")) {
+        mode = ROWS; full_axis = g.V * g.S; return v_head_ranges(g, g.S);
+    }
+    if (ends_with(name, "ssm_alpha.weight") || ends_with(name, "ssm_beta.weight")) {
+        mode = ROWS; full_axis = g.V; return v_head_ranges(g, 1);
+    }
+    if (ends_with(name, "ssm_dt.bias") || ends_with(name, "ssm_a")) {
+        mode = COLS; full_axis = g.V; return v_head_ranges(g, 1);
+    }
+    if (ends_with(name, "ssm_out.weight")) {
+        mode = COLS; full_axis = g.V * g.S; return v_head_ranges(g, g.S);
+    }
+    // wq holds [q|gate] interleaved per head, so a head block slices as one contiguous run
+    if (ends_with(name, "attn_q.weight")) {
+        mode = ROWS; full_axis = 2 * g.H * g.HD;
+        return { { g.rank * own_h * 2 * g.HD, own_h * 2 * g.HD } };
+    }
+    if (ends_with(name, "attn_k.weight") || ends_with(name, "attn_v.weight")) {
+        mode = ROWS; full_axis = g.HK * g.HD; return { { g.rank * own_hk * g.HD, own_hk * g.HD } };
+    }
+    if (ends_with(name, "attn_output.weight")) {
+        mode = COLS; full_axis = g.H * g.HD; return { { g.rank * own_h * g.HD, own_h * g.HD } };
+    }
+    if (ends_with(name, "ffn_gate_shexp.weight") || ends_with(name, "ffn_up_shexp.weight")) {
+        mode = ROWS; full_axis = g.FF; return { { g.rank * g.FF / g.nr, g.FF / g.nr } };
+    }
+    if (ends_with(name, "ffn_down_shexp.weight")) {
+        mode = COLS; full_axis = g.FF; return { { g.rank * g.FF / g.nr, g.FF / g.nr } };
+    }
+    mode = NONE; full_axis = 0; return {};
 }
 
-}  // namespace
+void fix_nb(ggml_tensor * t) {
+    t->nb[0] = ggml_type_size(t->type);
+    t->nb[1] = ggml_row_size(t->type, t->ne[0]);
+    t->nb[2] = t->nb[1] * t->ne[1];
+    t->nb[3] = t->nb[2] * t->ne[2];
+}
 
-bool llama_tp_localize_hparams(llama_hparams & hp, int rank, int nranks, std::string & err) {
-    auto even = [&](int64_t n, const char * what) {
-        if (n % nranks) {
-            err = std::string(what) + " (" + std::to_string(n) + ") does not divide by " + std::to_string(nranks);
+// a private buffer to hold a gathered slice: host mappings go to plain CPU memory,
+// device tensors keep their device buffer type
+ggml_backend_buffer_t alloc_private(const ggml_tensor * t, size_t bytes) {
+    ggml_backend_buffer_type_t buft = t->buffer ? ggml_backend_buffer_get_type(t->buffer) : nullptr;
+    if (buft == nullptr || ggml_backend_buft_is_host(buft)) {
+        // lazy tensors have no buffer yet; give the slice a real one on the compute device
+        ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+        if (!dev) {
+            dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        }
+        buft = ggml_backend_dev_buffer_type(dev);
+    }
+    return ggml_backend_buft_alloc_buffer(buft, bytes);
+}
+
+void detach_into(ggml_tensor * t, ggml_backend_buffer_t nb, const uint8_t * src, size_t bytes) {
+    t->buffer = nb;
+    t->data = (uint8_t *) ggml_backend_buffer_get_base(nb);
+    ggml_backend_tensor_set(t, src, 0, bytes);
+}
+
+void apply_rows(const std::string & name, ggml_tensor * t, const llama_model_loader::llama_tensor_weight & w,
+                llama_model_loader & ml, const std::vector<Range> & ranges, std::string & err) {
+    const int64_t rb = row_bytes_of(t);
+    const int64_t total = total_count(ranges);
+    if (ranges.size() == 1) {
+        // contiguous slice: re-point the mapping view, no copy
+        t->data = (uint8_t *) t->data + ranges[0].begin * rb;
+        t->ne[1] = ranges[0].count;
+        fix_nb(t);
+        return;
+    }
+    const int64_t full_bytes = t->ne[1] * rb;
+    const int64_t dst_bytes = total * rb;
+    std::vector<uint8_t> fallback(full_bytes);
+    const uint8_t * fsrc = (const uint8_t *) ml.load_data_range(w, 0, full_bytes, fallback.data());
+    if (fsrc == nullptr) {
+        err = "tp: read failed for " + name;
+        return;
+    }
+    std::vector<uint8_t> dst(dst_bytes);
+    int64_t i = 0;
+    for (const auto & r : ranges) {
+        memcpy(dst.data() + i * rb, fsrc + r.begin * rb, r.count * rb);
+        i += r.count;
+    }
+    ggml_backend_buffer_t nb = alloc_private(t, dst_bytes);
+    if (!nb) {
+        err = "tp: alloc failed for " + name;
+        return;
+    }
+    detach_into(t, nb, dst.data(), dst_bytes);
+    t->ne[1] = total;
+    fix_nb(t);
+}
+
+void apply_cols(const std::string & name, ggml_tensor * t, const llama_model_loader::llama_tensor_weight & w,
+                llama_model_loader & ml, const std::vector<Range> & ranges, std::string & err) {
+    const int64_t rb_full = row_bytes_of(t);
+    const int64_t ne1 = t->ne[1];
+    const int64_t total = total_count(ranges);
+    const int64_t blk = ggml_blck_size(t->type);
+    const int64_t ts  = ggml_type_size(t->type);
+    const int64_t full_bytes = ne1 * rb_full;
+    const int64_t dst_bytes = ne1 * total / blk * ts;
+    std::vector<uint8_t> fallback(full_bytes);
+    const uint8_t * fsrc = (const uint8_t *) ml.load_data_range(w, 0, full_bytes, fallback.data());
+    if (fsrc == nullptr) {
+        err = "tp: read failed for " + name;
+        return;
+    }
+    fprintf(stderr, "Tpc: gather %s dst %ld\n", name.c_str(), (long) dst_bytes);
+    std::vector<uint8_t> dst(dst_bytes);
+    const int64_t rb_dst = total / blk * ts;
+    for (int64_t i = 0; i < ne1; ++i) {
+        int64_t d0 = 0;
+        for (const auto & r : ranges) {
+            memcpy(dst.data() + i * rb_dst + d0,
+                   fsrc + i * rb_full + r.begin / blk * ts,
+                   r.count / blk * ts);
+            d0 += r.count / blk * ts;
+        }
+    }
+    fprintf(stderr, "Tpc: alloc %s\n", name.c_str());
+    ggml_backend_buffer_t nb = alloc_private(t, dst_bytes);
+    if (!nb) {
+        err = "tp: alloc failed for " + name;
+        return;
+    }
+    fprintf(stderr, "Tpc: detach %s\n", name.c_str());
+    detach_into(t, nb, dst.data(), dst_bytes);
+    t->ne[0] = total;
+    fix_nb(t);
+}
+
+bool localize(llama_hparams & hp, int nr, std::string & err) {
+    auto even = [&](uint32_t n, const char * what) -> bool {
+        if (n % nr) {
+            err = std::string(what) + " does not divide by the cards";
             return false;
         }
         return true;
     };
-    if (hp.ssm_n_group % nranks) { err = "ssm_n_group does not divide by the cards"; return false; }
+    if (!even(hp.ssm_n_group, "ssm_n_group")) return false;
     if (hp.ssm_dt_rank % hp.ssm_n_group) { err = "ssm_dt_rank is not a multiple of ssm_n_group"; return false; }
-    if (hp.ssm_n_group / nranks == 0) { err = "ssm_n_group too small to split"; return false; }
-    if (hp.n_ff_shexp && hp.n_ff_shexp % nranks) {
-        err = "n_ff_shexp does not divide by the cards"; return false;
-    }
+    if (hp.ssm_n_group / nr == 0) { err = "ssm_n_group too small to split"; return false; }
+    if (hp.n_ff_shexp && hp.n_ff_shexp % nr) { err = "n_ff_shexp does not divide by the cards"; return false; }
 
     const uint32_t nl = hp.n_layer();
     for (uint32_t il = 0; il < nl; ++il) {
-        if (hp.n_head_arr[il] % nranks || hp.n_head_kv_arr[il] % nranks) {
-            err = "layer " + std::to_string(il) + " heads do not divide by the cards"; return false;
+        if (hp.n_head_arr[il] % nr || hp.n_head_kv_arr[il] % nr) {
+            err = "layer " + std::to_string(il) + " heads do not divide by the cards";
+            return false;
         }
-        hp.n_head_arr[il]    /= nranks;
-        hp.n_head_kv_arr[il] /= nranks;
+        hp.n_head_arr[il]    /= nr;
+        hp.n_head_kv_arr[il] /= nr;
     }
-    hp.ssm_n_group /= nranks;
-    hp.ssm_dt_rank /= nranks;
+    hp.ssm_n_group /= nr;
+    hp.ssm_dt_rank /= nr;
     if (hp.n_ff_shexp) {
-        hp.n_ff_shexp /= nranks;
+        hp.n_ff_shexp /= nr;
     }
     return true;
 }
 
-bool llama_tp_transform_weights(llama_model_loader & ml, int rank, int nranks,
-                                const llama_hparams & hp, std::string & err) {
-    g_plans.clear();
+} // namespace
 
-    for (auto & [name, w] : ml.weights_map) {
+bool llama_tp_post_load(llama_model_base & model, llama_model_loader & ml,
+                        int rank, int nranks, std::string & err) {
+    if (nranks <= 1 || rank < 0 || rank >= nranks) {
+        err = "tp: invalid rank";
+        return false;
+    }
+    llama_hparams & hp = model.hparams;   // still FULL here
+
+    if (getenv("TP_DUMP")) {
+        FILE * df = fopen("/root/tp-test/full.tsv", "w");
+        if (df) {
+            fprintf(df, "K\t%u\n", hp.ssm_n_group);
+            fprintf(df, "V\t%u\n", hp.ssm_dt_rank);
+            fprintf(df, "S\t%u\n", hp.ssm_d_state);
+            fprintf(df, "FF\t%u\n", hp.n_ff_shexp);
+            fprintf(df, "HD\t%u\n", hp.n_embd_head_k(0));
+            fprintf(df, "NL\t%u\n", hp.n_layer());
+            for (uint32_t il = 0; il < hp.n_layer(); ++il) {
+                fprintf(df, "H\t%u\t%u\n", il, hp.n_head(il));
+            }
+            std::map<uint32_t, uint64_t> min_offs;
+            for (auto & [name, w] : ml.weights_map) {
+                auto it = min_offs.find(w.idx);
+                if (it == min_offs.end() || w.offs < it->second) min_offs[w.idx] = w.offs;
+            }
+            for (auto & [idx, off] : min_offs) {
+                fprintf(df, "D\t%u\t%lu\n", idx, (unsigned long) off);
+            }
+            for (auto & [name, w] : ml.weights_map) {
+                const ggml_tensor * t = w.tensor;
+                if (!t) continue;
+                fprintf(df, "T\t%s\t%u\t%lu\t%ld\t%ld\t%ld\t%ld\t%d\t%ld\t%ld\n",
+                        name.c_str(), w.idx, (unsigned long) w.offs,
+                        (long) t->ne[0], (long) t->ne[1], (long) t->ne[2], (long) t->ne[3],
+                        (int) t->type, (long) ggml_type_size(t->type), (long) ggml_blck_size(t->type));
+            }
+            fclose(df);
+        }
+    }
+
+    const auto & tmap = llama_internal_get_tensor_map((const llama_model *) &model);
+
+    for (auto & [name, t] : tmap) {
         int il = -1;
         if (sscanf(name.c_str(), "blk.%d.", &il) != 1) {
             continue;
         }
-        const Geometry g = make_geometry(hp, rank, nranks, (uint32_t) il);
-        ggml_tensor * mt = w.tensor;   // metadata tensor (full shape, not yet allocated)
-        Mode mode = ROWS;
-        const std::vector<Range> r = family_ranges(name, hp.is_recr(il), g, &mode);
-        if (r.empty()) {
+        if (t == nullptr) {
             continue;
         }
-        const int64_t blck = ggml_blck_size(mt->type);
+        const auto wit = ml.weights_map.find(name);
+        if (wit == ml.weights_map.end()) {
+            continue;
+        }
+        const auto & w = wit->second;
+        Geometry g;
+        g.rank = rank; g.nr = nranks;
+        g.K  = hp.ssm_n_group;
+        g.V  = hp.ssm_dt_rank;
+        g.S  = hp.ssm_d_state;
+        g.H  = hp.n_head(il);
+        g.HK = hp.n_head_kv(il);
+        g.HD = hp.n_embd_head_k(il);
+        g.FF = hp.n_ff_shexp ? hp.n_ff_shexp : hp.n_ff(il);
+        if (g.K == 0 || g.V == 0 || g.S == 0) {
+            continue;
+        }
+
+        Mode mode = NONE;
+        int64_t full_axis = 0;
+        std::vector<Range> ranges = ranges_for(name, g, mode, full_axis);
+        if (mode == NONE) {
+            continue;
+        }
+
+        const int64_t axis = (mode == ROWS) ? t->ne[1] : t->ne[0];
+        if (axis != full_axis) {
+            err = "tp: " + name + " axis " + std::to_string(axis) + " != expected " + std::to_string(full_axis);
+            return false;
+        }
 
         if (mode == ROWS) {
-            const int64_t total = mt->ne[1];
-            int64_t hi = 0;
-            for (const auto & x : r) {
-                if (x.begin < 0 || x.begin + x.count > total) {
-                    err = name + ": row slice out of bounds"; return false;
-                }
-                hi = x.begin + x.count;
-            }
-            const int64_t rb = row_bytes_of(mt);
-            Range c;
-            if (merge_contiguous(r, &c) && c.begin + c.count <= total) {
-                w.offs += c.begin * rb;
-                mt->ne[1] = c.count;
-            } else {
-                Plan p; p.mode = ROWS; p.orig_offs = w.offs; p.full_bytes = total * rb;
-                p.rb_full = rb; p.rb_dst = rb; p.ranges = r;
-                g_plans[name] = p;
-                w.offs += r[0].begin * rb;
-                mt->ne[1] = total_count(r);
-            }
+            apply_rows(name, t, w, ml, ranges, err);
         } else {
-            for (const auto & x : r) {
-                if (x.begin % blck || x.count % blck) {
-                    err = name + ": column slice cuts a quant block"; return false;
-                }
-            }
-            const int64_t n0 = total_count(r);
-            if (n0 % blck) {
-                err = name + ": slice width is not block aligned"; return false;
-            }
-            const int64_t rb_full = row_bytes_of(mt);
-            const int64_t rb_dst  = n0 / blck * ggml_type_size(mt->type);
-            Plan p; p.mode = COLS; p.orig_offs = w.offs; p.full_bytes = mt->ne[1] * rb_full;
-            p.rb_full = rb_full; p.rb_dst = rb_dst; p.ranges = r;
-            g_plans[name] = p;
-            mt->ne[0] = n0;
+            apply_cols(name, t, w, ml, ranges, err);
+        }
+        if (!err.empty()) {
+            return false;
         }
     }
-    return true;
-}
 
-void llama_tp_gather(llama_model_loader & ml, std::string & err) {
-    if (g_plans.empty()) {
-        return;
-    }
-    for (const auto & [name, p] : g_plans) {
-        auto it = ml.weights_map.find(name);
-        if (it == ml.weights_map.end()) {
-            continue;   // tensor not required by the arch
-        }
-        const auto & w = it->second;
-        ggml_tensor * t = w.tensor;
-
-        const int64_t n_rows   = t->ne[1];
-        const int64_t n_bytes  = ggml_nbytes(t);
-        std::vector<uint8_t> dst(n_bytes);
-        std::vector<uint8_t> full(p.full_bytes);
-        if (!ml.load_data_range(w, p.orig_offs, p.full_bytes, full.data())) {
-            err = "tp gather: read failed for " + name; return;
-        }
-        const uint8_t * f = full.data();
-
-        if (p.mode == ROWS) {
-            int64_t done = 0;
-            size_t seg = 0;
-            for (int64_t i = 0; i < n_rows; ++i) {
-                while (seg + 1 < p.ranges.size() && i >= done + p.ranges[seg].count) {
-                    done += p.ranges[seg].count;
-                    ++seg;
-                }
-                const int64_t src_row = p.ranges[seg].begin + (i - done);
-                memcpy(dst.data() + i * p.rb_dst, f + src_row * p.rb_full, p.rb_dst);
-            }
-        } else {
-            const int64_t blck = ggml_blck_size(t->type);
-            for (int64_t i = 0; i < n_rows; ++i) {
-                int64_t d0 = 0;
-                for (const auto & x : p.ranges) {
-                    memcpy(dst.data() + i * p.rb_dst + d0,
-                           f + i * p.rb_full + x.begin / blck * ggml_type_size(t->type),
-                           x.count / blck * ggml_type_size(t->type));
-                    d0 += x.count / blck * ggml_type_size(t->type);
-                }
-            }
-        }
-
-        ggml_backend_buffer_t buf = t->buffer;
-        if (buf == nullptr) {
-            err = "tp gather: " + name + " has no buffer"; return;
-        }
-        ggml_backend_tensor_set(t, dst.data(), 0, n_bytes);
-    }
-    g_plans.clear();
+    return localize(hp, nranks, err);
 }
