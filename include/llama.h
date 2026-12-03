@@ -361,6 +361,9 @@ extern "C" {
         bool no_host;         // bypass host buffer allowing extra buffers to be used
         bool no_alloc;        // only load metadata and simulate memory allocations
         bool load_mtp;        // whether to load MTP layers
+        // tensor-parallel decode (plan T2): the rank this model instance loads (-1 = off)
+        int32_t tp_rank;
+        int32_t tp_nranks;
     };
 
     struct llama_sampler_seq_config {

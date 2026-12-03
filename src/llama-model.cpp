@@ -1,4 +1,5 @@
 #include "llama-model.h"
+#include "llama-tp.h"
 
 #include "llama-arch.h"
 #include "llama-ext.h"
@@ -1551,6 +1552,18 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
     // per-arch hparams
     load_arch_hparams(ml);
 
+    // tensor-parallel decode (plan T2): rank-local geometry and weight metadata before any tensor is created
+    if (params.tp_rank >= 0 && arch == LLM_ARCH_QWEN4EXP) {
+        std::string tp_err;
+        if (!llama_tp_localize_hparams(hparams, params.tp_rank, params.tp_nranks, tp_err) ||
+                !llama_tp_transform_weights(ml, params.tp_rank, params.tp_nranks, hparams, tp_err)) {
+            throw std::runtime_error(format("tensor-parallel load failed: %s", tp_err.c_str()));
+        }
+        LLAMA_LOG_INFO("%s: tensor-parallel: rank %d of %d - heads %u/%u, gdn %u/%u, shexp %u\n",
+                __func__, params.tp_rank, params.tp_nranks, hparams.n_head(0), hparams.n_head_kv(0),
+                hparams.ssm_n_group, hparams.ssm_dt_rank, hparams.n_ff_shexp);
+    }
+
     pimpl->n_bytes = ml.n_bytes;
 
     pimpl->desc_str = arch_name() + " " + type_name() + " " + ml.ftype_name();
@@ -2056,6 +2069,15 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     for (auto & [ctx, bufs] : ctx_bufs) {
         if (!ml.load_all_data(ctx, bufs, use_mlock ? &pimpl->mlock_mmaps : NULL, params.progress_callback, params.progress_callback_user_data)) {
             return false;
+        }
+    }
+
+    // tensor-parallel (plan T2): scatter the gathered slice families into their rank-local tensors
+    if (params.tp_rank >= 0) {
+        std::string tp_err;
+        llama_tp_gather(ml, tp_err);
+        if (!tp_err.empty()) {
+            throw std::runtime_error(format("tensor-parallel gather failed: %s", tp_err.c_str()));
         }
     }
 
@@ -3137,6 +3159,8 @@ llama_model_params llama_model_default_params() {
         /*.no_host                     =*/ false,
         /*.no_alloc                    =*/ false,
         /*.load_mtp                    =*/ false,
+        /*.tp_rank                     =*/ -1,
+        /*.tp_nranks                   =*/ 2,
     };
 
     return result;
