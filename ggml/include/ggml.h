@@ -591,6 +591,7 @@ extern "C" {
         GGML_OP_DSV4_HC_POST,
         GGML_OP_QSA_SELECT,
         GGML_OP_QSA_DECODE,
+        GGML_OP_TP_ADD_PEER,
 
         GGML_OP_UNARY,
 
@@ -2861,6 +2862,13 @@ extern "C" {
             struct ggml_tensor     * tok_pos,
             int32_t                  kpool,
             int32_t                  ncols);
+// tensor-parallel decode exchange: dst = self + peer's partial, over mapped coherent host slots
+// slots layout: [2][n_max][n_embd+1] F32; row = (seq, payload); op_params[0] = self rank index
+GGML_API struct ggml_tensor * ggml_tp_add_peer(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * self,
+        struct ggml_tensor  * slots);
+
 
     // the k-pool layout of one sequence whose positions are contiguous, from the positions of its cells (the tables
     // the QSA indexer and selection read, built on the device instead of on the host every graph)

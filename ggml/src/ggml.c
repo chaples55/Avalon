@@ -1127,7 +1127,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "PLE_MIX",
 };
 
-static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
+static_assert(GGML_OP_COUNT == 106, "GGML_OP_COUNT != 105");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1227,6 +1227,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "dsv4_hc_post(x, residual, post, comb)",
     "qsa_select(sel, top_score, kq_mask)",
     "qsa_decode(q, idx_q, idx_k, ...)",
+    "tp_add_peer(self, slots)",
 
     "unary(x)",
 
@@ -1247,7 +1248,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "ple_mix(x)",
 };
 
-static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
+static_assert(GGML_OP_COUNT == 106, "GGML_OP_COUNT != 105");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6801,6 +6802,24 @@ struct ggml_tensor * ggml_qsa_select_tiles(
     result->src[2] = vis;
     result->src[3] = tok_pos;
     result->src[4] = lists;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_tp_add_peer(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * self,
+        struct ggml_tensor  * slots) {
+    GGML_ASSERT(self->type  == GGML_TYPE_F32 && ggml_is_contiguous(self));
+    GGML_ASSERT(slots->type == GGML_TYPE_F32 && ggml_is_contiguous(slots));
+
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, ggml_n_dims(self), self->ne);
+
+    ggml_set_op_params_i32(result, 0, 0);   // self rank index, set by the graph builder
+
+    result->op     = GGML_OP_TP_ADD_PEER;
+    result->src[0] = self;
+    result->src[1] = slots;
 
     return result;
 }

@@ -550,6 +550,14 @@ extern "C" {
     LLAMA_API struct llama_model * llama_model_load_from_file(
                              const char * path_model,
               struct llama_model_params   params);
+    // tensor-parallel (plan T3): stash of the model path for the rank-1 load
+    LLAMA_API void        llama_tp_set_model_path(const char * path);
+    LLAMA_API const char * llama_tp_model_path(void);
+    LLAMA_API int          llama_tp_get_rank(void);
+    LLAMA_API void        llama_tp_slots_reset(void);
+    LLAMA_API void        llama_tp_set_buft_overrides(const struct llama_model_tensor_buft_override * o);
+    LLAMA_API const struct llama_model_tensor_buft_override * llama_tp_buft_overrides(void);
+
 
     // Load a model from an open FILE pointer
     // The GGUF is read from the current position, so it can be embedded in a larger file

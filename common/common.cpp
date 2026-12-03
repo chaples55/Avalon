@@ -1364,6 +1364,14 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
             params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
     }
 
+    // tensor-parallel (plan T3): the main model is rank 0 of 2; llama_context loads rank 1
+    static const bool tp_on_env = getenv("LLAMA_TP") && atoi(getenv("LLAMA_TP")) != 0;
+    if (tp_on_env) {
+        mparams.tp_rank   = 0;
+        mparams.tp_nranks = 2;
+        llama_tp_set_model_path(params.model.path.c_str());
+        llama_tp_set_buft_overrides(params.tensor_buft_overrides.empty() ? nullptr : params.tensor_buft_overrides.data());
+    }
     llama_model * model = llama_model_load_from_file(params.model.path.c_str(), mparams);
     if (model == NULL) {
         return;

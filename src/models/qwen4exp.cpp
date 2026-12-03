@@ -1,4 +1,5 @@
 #include "models.h"
+#include "llama-tp.h"
 #include "llama-impl.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
@@ -725,9 +726,9 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
         ggml_build_forward_expand(gf, cur);
 
         if (hparams.is_recr(il)) {
-            cur = build_layer_attn_linear(inp->get_recr(), cur, il);
+            cur = llama_tp_wrap(ctx0, build_layer_attn_linear(inp->get_recr(), cur, il), ubatch.n_tokens);
         } else {
-            cur = build_layer_attn(inp->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, sections, il);
+            cur = llama_tp_wrap(ctx0, build_layer_attn(inp->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, sections, il), ubatch.n_tokens);
         }
 
         if (il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
@@ -947,7 +948,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llama_model & model, const llm_
         return;
     }
 
-    cur    = build_layer_attn(inp_hyb->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, sections, il);
+    cur    = llama_tp_wrap(ctx0, build_layer_attn(inp_hyb->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, sections, il), ubatch.n_tokens);
     res_hc = build_hc_combine(res_hc, cur, inject, il);
 
     // only the output rows go through the FFN when nothing reads the others (the attention above has

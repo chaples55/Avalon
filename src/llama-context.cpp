@@ -592,22 +592,49 @@ llama_context::llama_context(
         // tensor-parallel decode (plan T1): rank 1 is a child context over all layers on the second
         // device, run in lockstep by decode(). Until slicing (T2) and exchange (T3) exist the two ranks
         // compute redundantly - the gate for this step is that it runs without crash or deadlock.
-        if (tp_on && stage_b == 0 && params.stage_device < 0 &&
-                params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && model.devices.size() == 2) {
+        if (tp_on && llama_tp_get_rank() == 0 && stage_b == 0 && params.stage_device < 0 &&
+                params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && true) {
             llama_context_params pr = params_orig;
             pr.n_batch      = params.n_batch;
             pr.n_ubatch     = params.n_ubatch;
             pr.stage_il0    = 0;
             pr.stage_il1    = -1;
-            pr.stage_device = 1;
+            pr.stage_device = -1;
             pr.samplers     = nullptr;
             pr.n_samplers   = 0;
             pr.embeddings   = false;
             pr.ctx_other    = nullptr;
-            LLAMA_LOG_INFO("%s: tensor-parallel: rank 1 context over all %u layers on %s (LLAMA_TP)\n",
-                    __func__, model.hparams.n_layer(), ggml_backend_dev_name(model.devices[1].dev));
-            tp_rank1.reset(new llama_context(model, pr));
-            memory.reset(new llama_memory_stage_pair(std::move(memory), tp_rank1->memory.get()));
+            LLAMA_LOG_INFO("%s: tensor-parallel: rank 1 loads its own sliced model on the second GPU (LLAMA_TP)\n", __func__);
+            ggml_backend_dev_t dev0 = model.devices.empty() ? nullptr : model.devices[0].dev;
+            ggml_backend_dev_t dev1 = nullptr;
+            if (dev0) {
+                ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev0);
+                for (size_t i = 0; i < ggml_backend_reg_dev_count(reg); ++i) {
+                    ggml_backend_dev_t d = ggml_backend_reg_dev_get(reg, i);
+                    if (d != dev0 && ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                        dev1 = d;
+                        break;
+                    }
+                }
+            }
+            if (!dev1) {
+                LLAMA_LOG_ERROR("%s: tensor-parallel: no second GPU found\n", __func__);
+            } else {
+                llama_model_params mp1 = llama_model_default_params();
+                static ggml_backend_dev_t tp_devs[2];
+                tp_devs[0] = dev1;
+                tp_devs[1] = nullptr;
+                mp1.devices   = tp_devs;
+                mp1.tensor_buft_overrides = llama_tp_buft_overrides();
+                mp1.tp_rank   = 1;
+                mp1.tp_nranks = 2;
+                tp_model1.reset(llama_model_load_from_file(llama_tp_model_path(), mp1));
+                if (!tp_model1.get()) {
+                    LLAMA_LOG_ERROR("%s: tensor-parallel: rank 1 model load failed\n", __func__);
+                } else {
+                    tp_rank1.reset(new llama_context(*tp_model1.get(), pr));
+                }
+            }
         }
     }
 
@@ -722,6 +749,14 @@ llama_context::llama_context(
 }
 
 llama_context::~llama_context() {
+    if (tp_thread.joinable()) {
+        {
+            std::lock_guard<std::mutex> lk(tp_mtx);
+            tp_quit = true;
+        }
+        tp_cv.notify_all();
+        tp_thread.join();
+    }
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
 
@@ -3128,11 +3163,56 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 }
             }
         } else {
+            llama_memory_context_ptr mctx1;
+            if (tp_rank1) {
+                // TP (plan T3): rank 1 runs the same ubatch concurrently on the second card;
+                // the exchange kernels rendezvous mid-graph, so enqueue rank 1 first
+                if (!tp_thread.joinable()) {
+                    tp_thread = std::thread([this]() {
+                        while (true) {
+                            std::unique_lock<std::mutex> lk(tp_mtx);
+                            tp_cv.wait(lk, [this]() { return tp_have || tp_quit; });
+                            if (tp_quit) {
+                                return;
+                            }
+                            const llama_ubatch ub  = *tp_ub;
+                            auto                 m1 = std::move(tp_m1_worker);
+                            tp_have = false;
+                            lk.unlock();
+                            ggml_status st1 = GGML_STATUS_SUCCESS;
+                            const bool ok = tp_rank1->process_ubatch(ub, ctx_type_to_graph_type(cparams.ctx_type), m1.get(), st1);
+                            m1.reset();
+                            lk.lock();
+                            tp_done = ok;
+                            tp_cv.notify_all();
+                        }
+                    });
+                }
+                if (tp_first) {
+                    llama_tp_slots_reset();
+                    tp_first = false;
+                }
+                mctx1 = tp_rank1->memory->init_batch(*balloc, n_ubatch_cur, embd_all);
+                if (!mctx1) {
+                    LLAMA_LOG_ERROR("%s: tensor-parallel: rank 1 memory context failed\n", __func__);
+                    return -4;
+                }
+                {
+                    std::lock_guard<std::mutex> lk(tp_mtx);
+                    tp_ub         = &ubatch;
+                    tp_m1_worker  = std::move(mctx1);
+                    tp_have       = true;
+                    tp_done       = false;
+                }
+                tp_cv.notify_all();
+            }
+
             res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
-            if (res && tp_rank1) {
-                // TP lockstep (plan T1): rank 1 computes the same ubatch on the second card
-                ggml_status status1;
-                if (!tp_rank1->process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status1)) {
+
+            if (tp_rank1) {
+                std::unique_lock<std::mutex> lk(tp_mtx);
+                tp_cv.wait(lk, [this]() { return tp_done; });
+                if (!tp_done) {
                     LLAMA_LOG_ERROR("%s: tensor-parallel rank 1 failed\n", __func__);
                     return -4;
                 }

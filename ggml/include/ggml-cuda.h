@@ -50,3 +50,10 @@ GGML_BACKEND_API ggml_backend_reg_t ggml_backend_cuda_reg(void);
 #ifdef  __cplusplus
 }
 #endif
+#ifdef __cplusplus
+extern "C" {
+#endif
+GGML_API void * ggml_cuda_host_alloc_mapped(size_t size);
+#ifdef __cplusplus
+}
+#endif

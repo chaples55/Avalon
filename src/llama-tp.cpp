@@ -8,6 +8,17 @@
 // geometry. Routed experts, router, hc_*, norms, indexer and PLE stay full (replicated).
 #include "llama-tp.h"
 
+#include "ggml-backend.h"
+#include "ggml-cuda.h"
+
+#include <string>
+
+// ---- T3 rank state (defined here so post_load can set them) ----
+static int g_tp_rank = -1;
+static int g_tp_nranks = 0;
+
+extern "C" int llama_tp_get_rank(void) { return g_tp_rank; }
+
 #include "llama-model.h"
 #include "llama-model-loader.h"
 #include "llama-hparams.h"
@@ -161,15 +172,16 @@ void apply_rows(const std::string & name, ggml_tensor * t, const llama_model_loa
     }
     const int64_t full_bytes = t->ne[1] * rb;
     const int64_t dst_bytes = total * rb;
-    std::vector<uint8_t> fallback(full_bytes);
-    const uint8_t * fsrc = (const uint8_t *) ml.load_data_range(w, 0, full_bytes, fallback.data());
-    if (fsrc == nullptr) {
-        err = "tp: read failed for " + name;
-        return;
-    }
+    // read the full tensor straight from the shard file: the mmap span may not cover this
+    // tensor (MoE CPU overrides shrink the mapped ranges), so the mapping pointer is not safe
+    std::vector<uint8_t> full(full_bytes);
+    ml.files[w.idx]->seek(w.offs, SEEK_SET);
+    ml.files[w.idx]->read_raw_unsafe(full.data(), full_bytes);
+    const uint8_t * fsrc = full.data();
     std::vector<uint8_t> dst(dst_bytes);
     int64_t i = 0;
     for (const auto & r : ranges) {
+        fprintf(stderr, "TPGATHER-R rows %s i %ld begin %ld count %ld\n", name.c_str(), (long) i, (long) r.begin, (long) r.count); fflush(stderr);
         memcpy(dst.data() + i * rb, fsrc + r.begin * rb, r.count * rb);
         i += r.count;
     }
@@ -192,18 +204,19 @@ void apply_cols(const std::string & name, ggml_tensor * t, const llama_model_loa
     const int64_t ts  = ggml_type_size(t->type);
     const int64_t full_bytes = ne1 * rb_full;
     const int64_t dst_bytes = ne1 * total / blk * ts;
-    std::vector<uint8_t> fallback(full_bytes);
-    const uint8_t * fsrc = (const uint8_t *) ml.load_data_range(w, 0, full_bytes, fallback.data());
-    if (fsrc == nullptr) {
-        err = "tp: read failed for " + name;
-        return;
-    }
+    // read the full tensor straight from the shard file: the mmap span may not cover this
+    // tensor (MoE CPU overrides shrink the mapped ranges), so the mapping pointer is not safe
+    std::vector<uint8_t> full(full_bytes);
+    ml.files[w.idx]->seek(w.offs, SEEK_SET);
+    ml.files[w.idx]->read_raw_unsafe(full.data(), full_bytes);
+    const uint8_t * fsrc = full.data();
     fprintf(stderr, "Tpc: gather %s dst %ld\n", name.c_str(), (long) dst_bytes);
     std::vector<uint8_t> dst(dst_bytes);
     const int64_t rb_dst = total / blk * ts;
     for (int64_t i = 0; i < ne1; ++i) {
         int64_t d0 = 0;
         for (const auto & r : ranges) {
+            fprintf(stderr, "TPGATHER-C cols %s i %ld d0 %ld\n", name.c_str(), (long) i, (long) d0); fflush(stderr);
             memcpy(dst.data() + i * rb_dst + d0,
                    fsrc + i * rb_full + r.begin / blk * ts,
                    r.count / blk * ts);
@@ -246,6 +259,7 @@ bool localize(llama_hparams & hp, int nr, std::string & err) {
     }
     hp.ssm_n_group /= nr;
     hp.ssm_dt_rank /= nr;
+    hp.ssm_d_inner /= nr;   // derived at load time from v_heads * state_size
     if (hp.n_ff_shexp) {
         hp.n_ff_shexp /= nr;
     }
@@ -260,6 +274,9 @@ bool llama_tp_post_load(llama_model_base & model, llama_model_loader & ml,
         err = "tp: invalid rank";
         return false;
     }
+    g_tp_rank = rank;
+    g_tp_nranks = nranks;
+
     llama_hparams & hp = model.hparams;   // still FULL here
 
     if (getenv("TP_DUMP")) {
@@ -346,4 +363,60 @@ bool llama_tp_post_load(llama_model_base & model, llama_model_loader & ml,
     }
 
     return localize(hp, nranks, err);
+}
+
+// ---- T3: exchange slots ----
+static void * g_slots_ptr = nullptr;
+static size_t g_slots_bytes = 0;
+static const int TP_NMAX = 16;
+
+static void tp_slots_init(int64_t n_embd) {
+    if (g_slots_ptr) {
+        GGML_ASSERT(g_slots_bytes == (size_t) 2 * TP_NMAX * (n_embd + 1) * sizeof(float));
+        return;
+    }
+    g_slots_bytes = (size_t) 2 * TP_NMAX * (n_embd + 1) * sizeof(float);
+    g_slots_ptr = ggml_cuda_host_alloc_mapped(g_slots_bytes);
+    if (!g_slots_ptr) {
+        GGML_ABORT("tp: mapped host alloc failed");
+    }
+    memset(g_slots_ptr, 0, g_slots_bytes);
+}
+
+ggml_tensor * llama_tp_wrap(struct ggml_context * ctx, struct ggml_tensor * cur, int64_t n_tokens) {
+    if (g_tp_rank < 0 || g_tp_nranks != 2) {
+        return cur;
+    }
+    static const int64_t tp_max = getenv("LLAMA_TP_MAX_EXCHANGE") ? atoi(getenv("LLAMA_TP_MAX_EXCHANGE")) : 16;
+    if (n_tokens > tp_max || n_tokens > TP_NMAX) {
+        return cur;
+    }
+    tp_slots_init(cur->ne[0]);
+
+    struct ggml_tensor * slots = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, cur->ne[0] + 1, 2 * TP_NMAX);
+    ggml_backend_buffer_t buf = ggml_backend_cpu_buffer_from_ptr(g_slots_ptr, g_slots_bytes);
+    if (ggml_backend_tensor_alloc(buf, slots, g_slots_ptr) != GGML_STATUS_SUCCESS) {
+        GGML_ABORT("tp: slots tensor alloc failed");
+    }
+    // the from_ptr buffer is a thin view over the shm mapping: leak it deliberately,
+    // the mapping lives for the process
+    (void) buf;
+
+    struct ggml_tensor * r = ggml_tp_add_peer(ctx, cur, slots);
+    r->op_params[0] = g_tp_rank;
+    return r;
+}
+
+static std::string g_tp_model_path;
+extern "C" void llama_tp_set_model_path(const char * path) { g_tp_model_path = path ? path : ""; }
+extern "C" const char * llama_tp_model_path(void) { return g_tp_model_path.c_str(); }
+
+static const llama_model_tensor_buft_override * g_tp_overrides = nullptr;
+extern "C" void llama_tp_set_buft_overrides(const llama_model_tensor_buft_override * o) { g_tp_overrides = o; }
+extern "C" const llama_model_tensor_buft_override * llama_tp_buft_overrides(void) { return g_tp_overrides; }
+
+extern "C" void llama_tp_slots_reset(void) {
+    if (g_slots_ptr) {
+        memset(g_slots_ptr, 0, g_slots_bytes);
+    }
 }
