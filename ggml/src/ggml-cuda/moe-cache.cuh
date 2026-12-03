@@ -59,6 +59,10 @@ bool ggml_cuda_moe_hosted_active();   // cudaStream_t, cudaEvent_t, the stream's
 // a copy from pageable host memory by a kernel through a pinned bounce buffer (the compute engine, never
 // the SDMA ring's staging, whose one lane a prefill's expert copies can hold for good): false when the
 // copy stayed with cudaMemcpyAsync (small, or the source pinned)
+// plan phase 3 step 1: pinned-range registry (see ggml_backend_cuda_set_tensor_2d_async)
+void ggml_cuda_pinned_range_add(const void * ptr, size_t size);
+void ggml_cuda_pinned_range_del(const void * ptr);
+
 bool ggml_cuda_host_copy_bounce(char * dst, size_t dpitch, const char * src, size_t spitch,
                                 size_t width, size_t height, void * stream);
 #endif

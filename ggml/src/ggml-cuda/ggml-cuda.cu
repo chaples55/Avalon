@@ -3900,11 +3900,76 @@ static bool ggml_backend_cuda_set_tensors_async(ggml_backend_t backend, int n, g
     return true;
 }
 
+// plan phase 3 step 1: registry of pinned host ranges. The async device-API copies bounce a
+// copy whose SOURCE crosses the end of a pinned registration (ROCm 10.x aborts such a DMA with
+// "invalid argument" - the IQ4_KS prefetch ring's last expert region at the model file's end);
+// copies inside a registration keep the fast path. ggml_cuda_pinned_range_add is called from
+// moe-cache.cu where a model-file mapping is pinned.
+static std::mutex g_pinned_rng_mu;
+static std::map<uintptr_t, size_t> g_pinned_ranges;   // base -> size
+
+void ggml_cuda_pinned_range_add(const void * ptr, size_t size) {
+    std::lock_guard<std::mutex> lock(g_pinned_rng_mu);
+    g_pinned_ranges[(uintptr_t) ptr] = size;
+}
+
+void ggml_cuda_pinned_range_del(const void * ptr) {
+    std::lock_guard<std::mutex> lock(g_pinned_rng_mu);
+    g_pinned_ranges.erase((uintptr_t) ptr);
+}
+
+static bool ggml_cuda_pinned_overruns(const void * src, size_t len) {
+    std::lock_guard<std::mutex> lock(g_pinned_rng_mu);
+    const uintptr_t p = (uintptr_t) src;
+    auto it = g_pinned_ranges.upper_bound(p);
+    if (it != g_pinned_ranges.begin()) {
+        --it;
+        if (p + len > it->first + it->second) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void ggml_cuda_bounce_pinned_copy(ggml_backend_cuda_context * cuda_ctx, char * dst, size_t dst_stride,
+        const char * src, size_t src_stride, size_t size, size_t n_copies, size_t total) {
+    void * tmp = nullptr;
+#if defined(GGML_USE_HIP)
+    if (hipHostAlloc(&tmp, total, hipHostAllocDefault) != hipSuccess) {
+#else
+    if (cudaHostAlloc(&tmp, total, cudaHostAllocDefault) != cudaSuccess) {
+#endif
+        (void) cudaGetLastError();
+        // no bounce buffer: fall back to the synchronous path (upstream 74989c439 handles pinned boundaries)
+        for (size_t i = 0; i < n_copies; i++) {
+            CUDA_CHECK(cudaMemcpy(dst + i*dst_stride, (const char *) src + i*src_stride, size, cudaMemcpyHostToDevice));
+        }
+        return;
+    }
+    memcpy(tmp, src, total);
+    cudaStream_t st = ggml_cuda_h2d_sync_stream(cuda_ctx->device);
+    for (size_t i = 0; i < n_copies; i++) {
+        CUDA_CHECK(cudaMemcpyAsync(dst + i*dst_stride, (const char *) tmp + i*src_stride, size, cudaMemcpyHostToDevice, st));
+    }
+    CUDA_CHECK(cudaStreamSynchronize(st));
+#if defined(GGML_USE_HIP)
+    CUDA_CHECK(hipHostFree(tmp));
+#else
+    CUDA_CHECK(cudaFreeHost(tmp));
+#endif
+}
+
 static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
+
+    // plan phase 3 step 1: narrow bounce guard (see the registry above)
+    if (ggml_cuda_pinned_overruns(data, size)) {
+        ggml_cuda_bounce_pinned_copy(cuda_ctx, (char *) tensor->data + offset, 0, (const char *) data, 0, size, 1, size);
+        return;
+    }
 
 #if defined(GGML_USE_HIP)
     // a pinned source by a kernel only while a hosted MoE block is queued (a DMA would wait behind its kernels on the
@@ -3957,6 +4022,17 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
+
+    // plan phase 3 step 1: narrow bounce guard (see the registry above)
+    {
+        const size_t sp = stride_data ? stride_data : size;
+        const size_t total = (n_copies > 1 ? (n_copies - 1) * sp : 0) + size;
+        if (ggml_cuda_pinned_overruns(data, total)) {
+            ggml_cuda_bounce_pinned_copy(cuda_ctx, (char *) tensor->data + offset,
+                stride_tensor ? stride_tensor : size, (const char *) data, sp, size, n_copies, total);
+            return;
+        }
+    }
 
 #if defined(GGML_USE_HIP)
     // as ggml_backend_cuda_set_tensor_async: a pinned source by a kernel only while a hosted MoE block is queued (the

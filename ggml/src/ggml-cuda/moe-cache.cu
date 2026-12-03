@@ -3181,6 +3181,9 @@ static bool moe_cache_pin_tensor(const moe_cache_session & session, moe_cache_de
     // platform has it: some refuse the flag (cudaDevAttrHostRegisterReadOnlySupported 0, a rented RTX 4090 with HMM
     // addressing), which then registered nothing at all, read as KFD's limit
     const unsigned flags = cudaHostRegisterPortable | cudaHostRegisterMapped;
+    // plan phase 3 step 1: register the pinned span so the async copies can bounce only the ones
+    // that cross its end (a DMA reading past a registration aborts on ROCm 10.x)
+    ggml_cuda_pinned_range_add((const void *) ib, ie - ib);
     cudaError_t err = cudaHostRegister((void *) ib, ie - ib, flags | cudaHostRegisterReadOnly);
     if (err == cudaErrorNotSupported) {
         (void) cudaGetLastError();
@@ -6655,7 +6658,7 @@ static void moe_cache_preload(const moe_cache_session & session, moe_cache_devic
     device.preload_us = ggml_time_us() - t0;
     MOE_CACHE_LOG("[moe-cache] CUDA%d preload: %zu experts (%.2f GiB) from %s in %.2f s, %zu of %u pairs outside the model\n",
             device.physical, loaded, bytes / 1073741824.0, path, (ggml_time_us() - t0) / 1e6, skipped, n_ranked);
-    GGML_LOG_INFO("[moe-cache] CUDA%d preload skips: tensor-not-found=%d pool-not-found=%d already-mapped=%d reserved-free=%d no-slot=%d\n",
+    MOE_CACHE_LOG("[moe-cache] CUDA%d preload skips: tensor-not-found=%d pool-not-found=%d already-mapped=%d reserved-free=%d no-slot=%d\n",
             device.physical, psk_tensor, psk_pool, psk_mapped, psk_reserved, psk_noslot);
 }
 
