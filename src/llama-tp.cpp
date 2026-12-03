@@ -181,7 +181,6 @@ void apply_rows(const std::string & name, ggml_tensor * t, const llama_model_loa
     std::vector<uint8_t> dst(dst_bytes);
     int64_t i = 0;
     for (const auto & r : ranges) {
-        fprintf(stderr, "TPGATHER-R rows %s i %ld begin %ld count %ld\n", name.c_str(), (long) i, (long) r.begin, (long) r.count); fflush(stderr);
         memcpy(dst.data() + i * rb, fsrc + r.begin * rb, r.count * rb);
         i += r.count;
     }
@@ -216,7 +215,6 @@ void apply_cols(const std::string & name, ggml_tensor * t, const llama_model_loa
     for (int64_t i = 0; i < ne1; ++i) {
         int64_t d0 = 0;
         for (const auto & r : ranges) {
-            fprintf(stderr, "TPGATHER-C cols %s i %ld d0 %ld\n", name.c_str(), (long) i, (long) d0); fflush(stderr);
             memcpy(dst.data() + i * rb_dst + d0,
                    fsrc + i * rb_full + r.begin / blk * ts,
                    r.count / blk * ts);

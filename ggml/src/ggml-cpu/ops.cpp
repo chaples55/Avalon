@@ -10232,13 +10232,6 @@ void ggml_compute_forward_ssm_conv_dil(
     const int64_t dil = ggml_get_op_params_i32(dst, 0);
 
     GGML_ASSERT(src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32);
-    if (dst->ne[0] != nr) {
-        fprintf(stderr, "CONVDIL-DIAG dst ne0=%ld nr=%ld src0 %s ne=[%ld,%ld,%ld,%ld] nb0=%ld src1 ne=[%ld,%ld] dst ne=[%ld,%ld,%ld,%ld]\n",
-                (long) dst->ne[0], (long) nr, src0->name, (long) src0->ne[0], (long) src0->ne[1], (long) src0->ne[2], (long) src0->ne[3],
-                (long) src0->nb[0], (long) src1->ne[0], (long) src1->ne[1],
-                (long) dst->ne[0], (long) dst->ne[1], (long) dst->ne[2], (long) dst->ne[3]);
-        fflush(stderr);
-    }
     GGML_ASSERT( dst->ne[0] == nr);
     GGML_ASSERT(src0->nb[0] == sizeof(float));
     GGML_ASSERT(src1->nb[0] == sizeof(float));

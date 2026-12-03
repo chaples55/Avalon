@@ -1107,6 +1107,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "DSV4_HC_POST",
     "QSA_SELECT",
     "QSA_DECODE",
+    "TP_ADD_PEER",
 
     "UNARY",
 
