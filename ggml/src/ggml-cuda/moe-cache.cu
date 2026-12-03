@@ -391,7 +391,7 @@ struct moe_cache_config {
     // the expert pool fills the card (plan phase 1 step 4; GGML_CUDA_MOE_CACHE_RESERVE_MB still
     // overrides)
     size_t reserve_mb = (getenv("GGML_MOE_CACHE_EXPERT_SPLIT") && atoi(getenv("GGML_MOE_CACHE_EXPERT_SPLIT")) != 0)
-        ? 6144 : 3072;
+        ? 1536 : 3072;
     bool reserve_explicit = false;
     size_t minimum_slab_bytes = moe_cache_slab_bytes_auto_min;
     size_t min_expert_bytes = moe_cache_expert_bytes_pre_ampere_min;
@@ -1212,7 +1212,9 @@ static moe_cache_config moe_cache_read_config() {
 // the reserve when it runs.
 static size_t moe_cache_recommended_reserve_bytes(size_t total_vram) {
     constexpr size_t MiB = 1024 * 1024;
-    return std::min<size_t>(400 * MiB, total_vram / 4);
+    const bool split = getenv("GGML_MOE_CACHE_EXPERT_SPLIT") && atoi(getenv("GGML_MOE_CACHE_EXPERT_SPLIT")) != 0;
+    const size_t base = split ? 1024 * MiB : 400 * MiB;
+    return std::min<size_t>(base, total_vram / 4);
 }
 
 static bool moe_cache_fail(const moe_cache_session & session, const char * stage) {
@@ -6450,10 +6452,15 @@ static void moe_cache_preload(const moe_cache_session & session, moe_cache_devic
     if (deal && moe_cache_expert_split() && session.devices.size() > 1) {
         std::vector<double> budget, dealt;
         int self = -1;
+        const double host_boost = getenv("GGML_MOE_SPLIT_DEAL_HOST_BOOST") ? atof(getenv("GGML_MOE_SPLIT_DEAL_HOST_BOOST")) : 1.0;
         for (int di = 0; di < (int) session.devices.size(); di++) {
             const moe_cache_device & dk = *session.devices[di];
             // DEAL=2: a card that preloaded already ends its band where its slots ran out
-            budget.push_back(dk.dead.load() ? 0.0 : deal_mode == 2 && &dk != &device && dk.preload_bytes ? (double) dk.preload_bytes : (double) dk.budget_limit);
+            double b = dk.dead.load() ? 0.0 : deal_mode == 2 && &dk != &device && dk.preload_bytes ? (double) dk.preload_bytes : (double) dk.budget_limit;
+            if (deal_mode == 1 && di == 0 && host_boost > 0.0) {
+                b *= host_boost;
+            }
+            budget.push_back(b);
             dealt.push_back(0.0);
             if (&dk == &device) {
                 self = di;
@@ -7954,6 +7961,8 @@ struct moe_split_card {
     float * d_glu = nullptr;
     char * d_q8_mid = nullptr;
     unsigned * d_q8_count = nullptr;
+    unsigned * d_chunk_cnt = nullptr;
+    unsigned * d_done_cnt = nullptr;
     float * d_res = nullptr;          // PSUM: its rows' down outputs (MOE_SPLIT_PSUM_TOKENS x n_used x n_embd), summed here
     float * d_w = nullptr;            // PSUM: the routing weights, copied here with the activations (read once over the link)
     int64_t n_embd = 0, n_ff = 0;
@@ -9013,7 +9022,25 @@ static __global__ void k_split_card_wait(const volatile uint32_t * flag0, uint32
     }
     // the activations over the link: on CUDA 16-byte reads that skip the caches (__ldcv: the buffer is rewritten every layer),
     // four in flight per thread (one 4-byte volatile read at a time took ~35 us for 3 tokens)
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#if defined(GGML_USE_HIP)
+    if (n_act % 4 == 0 && ((uintptr_t) m_act % 16) == 0 && ((uintptr_t) d_act % 16) == 0) {
+        using f32x4 = float __attribute__((ext_vector_type(4)));
+        const f32x4 * src = (const f32x4 *) m_act;
+        f32x4 * dst = (f32x4 *) d_act;
+        const int n4 = n_act / 4, step = blockDim.x;
+        int i = threadIdx.x;
+        for (; i + 3 * step < n4; i += 4 * step) {
+            const f32x4 a = __builtin_nontemporal_load(src + i);
+            const f32x4 b = __builtin_nontemporal_load(src + i + step);
+            const f32x4 c = __builtin_nontemporal_load(src + i + 2 * step);
+            const f32x4 e = __builtin_nontemporal_load(src + i + 3 * step);
+            dst[i] = a; dst[i + step] = b; dst[i + 2 * step] = c; dst[i + 3 * step] = e;
+        }
+        for (; i < n4; i += step) {
+            dst[i] = __builtin_nontemporal_load(src + i);
+        }
+    } else
+#elif !defined(GGML_USE_MUSA)
     if (n_act % 4 == 0 && ((uintptr_t) m_act % 16) == 0 && ((uintptr_t) d_act % 16) == 0) {
         const float4 * src = (const float4 *) m_act;
         float4 * dst = (float4 *) d_act;
@@ -9094,32 +9121,66 @@ static __global__ void k_split_card_done(const uint32_t * d_seq, volatile uint32
 // summed with their routing weights, written to the result row of the first of them divided by that row's weight; the
 // merge writes 0 to the others, and the weighting that follows the block gives back the sum
 static __global__ void k_split_card_psum(const uint64_t * d_plan, const uint64_t * d_plan2, int rows, int n_used,
-                                         const float * d_w, const float * d_res, float * m_res, int n_embd) {
+                                         const float * d_w, const float * d_res, float * m_res, int n_embd,
+                                         const uint32_t * d_seq, volatile uint32_t * flag, unsigned * d_done_cnt,
+                                         volatile unsigned long long * tlk) {
     const int t = blockIdx.x;
     int own[16];
     int n = 0;
     for (int s = 0; s < n_used && n < 16; s++) {
         const int r = t * n_used + s;
-        if (d_plan[2 * rows + r] != 0 || d_plan2[2 * rows + r] != 0) {
+        if (d_plan[2 * rows + r] != 0 || (d_plan2 && d_plan2[2 * rows + r] != 0)) {
             own[n++] = r;
         }
     }
-    if (n == 0) {
-        return;
-    }
-    // the weights from this card's memory: read from host memory, every thread's own reads crossed the link (a round
-    // trip each, in turn), in proportion to the card's rows
-    const float wd = d_w[own[0]];
-    float scale[16];
-    for (int j = 0; j < n; j++) {
-        scale[j] = wd != 0.0f ? d_w[own[j]] / wd : (j == 0 ? 1.0f : 0.0f);
-    }
-    for (int i = threadIdx.x; i < n_embd; i += blockDim.x) {
-        float sum = d_res[(size_t) own[0] * n_embd + i];
-        for (int j = 1; j < n; j++) {
-            sum += scale[j] * d_res[(size_t) own[j] * n_embd + i];
+    if (n > 0) {
+        const float wd = d_w[own[0]];
+        float scale[16];
+        for (int j = 0; j < n; j++) {
+            scale[j] = wd != 0.0f ? d_w[own[j]] / wd : (j == 0 ? 1.0f : 0.0f);
         }
-        m_res[(size_t) own[0] * n_embd + i] = sum;
+        if (n_embd % 4 == 0 && ((uintptr_t) d_res % 16) == 0 && ((uintptr_t) m_res % 16) == 0) {
+            const int n4 = n_embd / 4;
+            float4 * dst4 = (float4 *) (m_res + (size_t) own[0] * n_embd);
+            const float4 * r0 = (const float4 *) (d_res + (size_t) own[0] * n_embd);
+            for (int i = threadIdx.x; i < n4; i += blockDim.x) {
+                float4 sum = r0[i];
+                for (int j = 1; j < n; j++) {
+                    const float4 rj = ((const float4 *) (d_res + (size_t) own[j] * n_embd))[i];
+                    const float sc = scale[j];
+                    sum.x += sc * rj.x;
+                    sum.y += sc * rj.y;
+                    sum.z += sc * rj.z;
+                    sum.w += sc * rj.w;
+                }
+                dst4[i] = sum;
+            }
+        } else {
+            for (int i = threadIdx.x; i < n_embd; i += blockDim.x) {
+                float sum = d_res[(size_t) own[0] * n_embd + i];
+                for (int j = 1; j < n; j++) {
+                    sum += scale[j] * d_res[(size_t) own[j] * n_embd + i];
+                }
+                m_res[(size_t) own[0] * n_embd + i] = sum;
+            }
+        }
+    }
+    if (flag) {
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            __threadfence_system();
+            if (gridDim.x == 1 || atomicAdd(d_done_cnt, 1u) == gridDim.x - 1) {
+                if (gridDim.x > 1) {
+                    *d_done_cnt = 0;
+                }
+                const uint32_t seq = *d_seq;
+                *flag = seq;
+                if (tlk) {
+                    tlk[(seq % MOE_TL_RING) * 8 + 5] = moe_tl_clock();
+                    tlk[(seq % MOE_TL_RING) * 8 + 6] = seq;
+                }
+            }
+        }
     }
 }
 
@@ -10214,7 +10275,8 @@ static int moe_hosted_split(moe_hosted_state * st, moe_hosted_layer * layer, int
             // EXPERT SPLIT: the other cards as destinations, one expert at a time while one still ends the window sooner.
             // A card's term: its resident rows, then the moved experts' copies over its own link one after another, their
             // rows and the crossing of its rows through host memory (the same model's terms as card 0's)
-            if (!st->split_cards.empty() && layer->h_plan2k && layer->h_src && n_cpu > 0) {
+            static const bool move_away = getenv("GGML_MOE_SPLIT_MOVE_AWAY") && atoi(getenv("GGML_MOE_SPLIT_MOVE_AWAY")) != 0;
+            if (move_away && !st->split_cards.empty() && layer->h_plan2k && layer->h_src && n_cpu > 0) {
                 const int ncard = (int) st->split_cards.size();
                 std::vector<bool> taken(c.size(), false);
                 for (int b : best) {
@@ -11895,9 +11957,13 @@ static void moe_split_cards_create(moe_cache_session & session, moe_hosted_state
             cudaMalloc((void **) &card.d_glu, (size_t) rows * n_ff * sizeof(float)) == cudaSuccess &&
             cudaMalloc((void **) &card.d_q8_mid, mid_blocks * sizeof(block_q8_1)) == cudaSuccess &&
             cudaMalloc((void **) &card.d_q8_count, mid_blocks * sizeof(unsigned)) == cudaSuccess &&
+            cudaMalloc((void **) &card.d_chunk_cnt, 2 * MOE_GROUP_MAX_ROWS * sizeof(unsigned)) == cudaSuccess &&
+            cudaMalloc((void **) &card.d_done_cnt, sizeof(unsigned)) == cudaSuccess &&
             cudaMalloc((void **) &card.d_res, (size_t) MOE_SPLIT_PSUM_TOKENS * n_used * n_embd * sizeof(float)) == cudaSuccess &&
             cudaMalloc((void **) &card.d_w, (size_t) rows * sizeof(float)) == cudaSuccess &&
-            cudaMemset(card.d_q8_count, 0, mid_blocks * sizeof(unsigned)) == cudaSuccess;
+            cudaMemset(card.d_q8_count, 0, mid_blocks * sizeof(unsigned)) == cudaSuccess &&
+            cudaMemset(card.d_chunk_cnt, 0, 2 * MOE_GROUP_MAX_ROWS * sizeof(unsigned)) == cudaSuccess &&
+            cudaMemset(card.d_done_cnt, 0, sizeof(unsigned)) == cudaSuccess;
         if (!ok) {
             (void) cudaGetLastError();
             GGML_ABORT("EXPERT SPLIT: allocation on device %d failed", card.device->logical);
@@ -13282,46 +13348,61 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
                                                           w_src ? layer->m_w : nullptr, card.d_w, rows);
             quantize_row_q8_1_cuda(card.d_act, nullptr, card.d_q8_act, wtype, n_embd, n_embd, n_tokens * n_embd,
                                    n_tokens * n_embd, padded_embd, n_tokens, 1, 1, card.stream);
-            if (q8_fused && n_ff % QK8_1 == 0) {
-                ggml_cuda_moe_cache_mmv_fused(wtype, card.d_q8_act, card.d_plan, card.d_plan + rows, card.d_act_ids, card.d_glu,
-                                              n_embd, n_ff, rows, n_tokens, -INFINITY, INFINITY, -INFINITY, INFINITY,
-                                              card.stream, card.d_q8_mid, padded_ff / QK8_1, card.d_q8_count, card_groups(card.d_plan),
-                                              (int) n_tokens);
-            } else {
-                ggml_cuda_moe_cache_mmv_fused(wtype, card.d_q8_act, card.d_plan, card.d_plan + rows, card.d_act_ids, card.d_glu,
-                                              n_embd, n_ff, rows, n_tokens, -INFINITY, INFINITY, -INFINITY, INFINITY,
-                                              card.stream, nullptr, 0, nullptr, card_groups(card.d_plan), (int) n_tokens);
-                quantize_row_q8_1_cuda(card.d_glu, nullptr, card.d_q8_mid, wtype, n_ff, n_ff, (int64_t) rows * n_ff,
-                                       (int64_t) rows * n_ff, padded_ff, rows, 1, 1, card.stream);
-            }
             float * card_out = w_src ? card.d_res : layer->m_res;   // PSUM: summed below
-            ggml_cuda_moe_cache_mmv(down->src[0]->type, card.d_q8_mid, card.d_plan + 2 * rows, nullptr, card_out, n_ff,
-                                    n_embd, rows, rows, card.stream, card_groups(card.d_plan), (int) n_tokens);
-            // the experts the dispatcher moved to this card, once copied (the flag comes without any)
-            k_split_card_wait2<<<1, 256, 0, card.stream>>>(layer->m_flags + 34 + 8 * card.index, card.d_seq,
-                                                           layer->m_plan2k + (size_t) (card.index - 1) * 3 * rows, card.d_plan2,
-                                                           3 * rows, st->m_split_diag, card.index, g_tlk_m[card.index], (int) n_tokens);
-            // their rows quantized by the fused kernel as above (a separate quantization went over every row, moved or not)
-            static const bool fused2 = !getenv("GGML_MOE_SPLIT_FUSED2") || atoi(getenv("GGML_MOE_SPLIT_FUSED2")) != 0;
-            if (fused2 && q8_fused && n_ff % QK8_1 == 0) {
-                ggml_cuda_moe_cache_mmv_fused(wtype, card.d_q8_act, card.d_plan2, card.d_plan2 + rows, card.d_act_ids, card.d_glu,
-                                              n_embd, n_ff, rows, n_tokens, -INFINITY, INFINITY, -INFINITY, INFINITY,
-                                              card.stream, card.d_q8_mid, padded_ff / QK8_1, card.d_q8_count, card_groups(card.d_plan2),
-                                              (int) n_tokens);
-            } else {
-                ggml_cuda_moe_cache_mmv_fused(wtype, card.d_q8_act, card.d_plan2, card.d_plan2 + rows, card.d_act_ids, card.d_glu,
-                                              n_embd, n_ff, rows, n_tokens, -INFINITY, INFINITY, -INFINITY, INFINITY,
-                                              card.stream, nullptr, 0, nullptr, card_groups(card.d_plan2), (int) n_tokens);
-                quantize_row_q8_1_cuda(card.d_glu, nullptr, card.d_q8_mid, wtype, n_ff, n_ff, (int64_t) rows * n_ff,
-                                       (int64_t) rows * n_ff, padded_ff, rows, 1, 1, card.stream);
+            const auto card_gu_down = [&](const uint64_t * plan) -> bool {
+                return q8_fused && n_ff % QK8_1 == 0 && card.d_chunk_cnt &&
+                       ggml_cuda_moe_cache_mmv_gu_down(wtype, down->src[0]->type, card.d_q8_act, plan, card.d_act_ids, card.d_glu,
+                                                       n_embd, n_ff, rows, n_tokens, card.d_q8_mid, padded_ff / QK8_1, card.d_q8_count,
+                                                       card_out, card_groups(plan), (int) n_tokens, card.d_chunk_cnt, card.stream);
+            };
+            if (!card_gu_down(card.d_plan)) {
+                if (q8_fused && n_ff % QK8_1 == 0) {
+                    ggml_cuda_moe_cache_mmv_fused(wtype, card.d_q8_act, card.d_plan, card.d_plan + rows, card.d_act_ids, card.d_glu,
+                                                  n_embd, n_ff, rows, n_tokens, -INFINITY, INFINITY, -INFINITY, INFINITY,
+                                                  card.stream, card.d_q8_mid, padded_ff / QK8_1, card.d_q8_count, card_groups(card.d_plan),
+                                                  (int) n_tokens);
+                } else {
+                    ggml_cuda_moe_cache_mmv_fused(wtype, card.d_q8_act, card.d_plan, card.d_plan + rows, card.d_act_ids, card.d_glu,
+                                                  n_embd, n_ff, rows, n_tokens, -INFINITY, INFINITY, -INFINITY, INFINITY,
+                                                  card.stream, nullptr, 0, nullptr, card_groups(card.d_plan), (int) n_tokens);
+                    quantize_row_q8_1_cuda(card.d_glu, nullptr, card.d_q8_mid, wtype, n_ff, n_ff, (int64_t) rows * n_ff,
+                                           (int64_t) rows * n_ff, padded_ff, rows, 1, 1, card.stream);
+                }
+                ggml_cuda_moe_cache_mmv(down->src[0]->type, card.d_q8_mid, card.d_plan + 2 * rows, nullptr, card_out, n_ff,
+                                        n_embd, rows, rows, card.stream, card_groups(card.d_plan), (int) n_tokens);
             }
-            ggml_cuda_moe_cache_mmv(down->src[0]->type, card.d_q8_mid, card.d_plan2 + 2 * rows, nullptr, card_out, n_ff,
-                                    n_embd, rows, rows, card.stream, card_groups(card.d_plan2), (int) n_tokens);
+            static const bool move_away = getenv("GGML_MOE_SPLIT_MOVE_AWAY") && atoi(getenv("GGML_MOE_SPLIT_MOVE_AWAY")) != 0;
+            if (move_away) {
+                // the experts the dispatcher moved to this card, once copied (the flag comes without any)
+                k_split_card_wait2<<<1, 256, 0, card.stream>>>(layer->m_flags + 34 + 8 * card.index, card.d_seq,
+                                                               layer->m_plan2k + (size_t) (card.index - 1) * 3 * rows, card.d_plan2,
+                                                               3 * rows, st->m_split_diag, card.index, g_tlk_m[card.index], (int) n_tokens);
+                static const bool fused2 = !getenv("GGML_MOE_SPLIT_FUSED2") || atoi(getenv("GGML_MOE_SPLIT_FUSED2")) != 0;
+                if (!fused2 || !card_gu_down(card.d_plan2)) {
+                    if (fused2 && q8_fused && n_ff % QK8_1 == 0) {
+                        ggml_cuda_moe_cache_mmv_fused(wtype, card.d_q8_act, card.d_plan2, card.d_plan2 + rows, card.d_act_ids, card.d_glu,
+                                                      n_embd, n_ff, rows, n_tokens, -INFINITY, INFINITY, -INFINITY, INFINITY,
+                                                      card.stream, card.d_q8_mid, padded_ff / QK8_1, card.d_q8_count, card_groups(card.d_plan2),
+                                                      (int) n_tokens);
+                    } else {
+                        ggml_cuda_moe_cache_mmv_fused(wtype, card.d_q8_act, card.d_plan2, card.d_plan2 + rows, card.d_act_ids, card.d_glu,
+                                                      n_embd, n_ff, rows, n_tokens, -INFINITY, INFINITY, -INFINITY, INFINITY,
+                                                      card.stream, nullptr, 0, nullptr, card_groups(card.d_plan2), (int) n_tokens);
+                        quantize_row_q8_1_cuda(card.d_glu, nullptr, card.d_q8_mid, wtype, n_ff, n_ff, (int64_t) rows * n_ff,
+                                               (int64_t) rows * n_ff, padded_ff, rows, 1, 1, card.stream);
+                    }
+                    ggml_cuda_moe_cache_mmv(down->src[0]->type, card.d_q8_mid, card.d_plan2 + 2 * rows, nullptr, card_out, n_ff,
+                                            n_embd, rows, rows, card.stream, card_groups(card.d_plan2), (int) n_tokens);
+                }
+            }
             if (w_src) {
-                k_split_card_psum<<<(unsigned) n_tokens, 256, 0, card.stream>>>(card.d_plan, card.d_plan2, rows, n_used,
-                                                                               card.d_w, card.d_res, layer->m_res, (int) n_embd);
+                k_split_card_psum<<<(unsigned) n_tokens, 256, 0, card.stream>>>(card.d_plan, move_away ? card.d_plan2 : nullptr, rows, n_used,
+                                                                               card.d_w, card.d_res, layer->m_res, (int) n_embd,
+                                                                               card.d_seq, layer->m_flags + 32 + 8 * card.index,
+                                                                               card.d_done_cnt, g_tlk_m[card.index]);
+            } else {
+                k_split_card_done<<<1, 1, 0, card.stream>>>(card.d_seq, layer->m_flags + 32 + 8 * card.index, g_tlk_m[card.index]);
             }
-            k_split_card_done<<<1, 1, 0, card.stream>>>(card.d_seq, layer->m_flags + 32 + 8 * card.index, g_tlk_m[card.index]);
             CUDA_CHECK(cudaGetLastError());
             cards = true;
         }

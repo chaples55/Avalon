@@ -4161,7 +4161,10 @@ static void ggml_backend_sched_prime_moe_cache(ggml_backend_sched_t sched, struc
     // there only) and the layer's hosted MoE blocks run there (ggml_backend_sched_moe_layer_backend), its activations
     // copied over by the scheduler. The prefill's expert products stay on the first GPU with the prefetch: a layer that
     // GPU does not cache is copied whole, as an uncached one is
-    static const bool layer_device = !getenv("GGML_MOE_CACHE_LAYER_DEVICE") || atoi(getenv("GGML_MOE_CACHE_LAYER_DEVICE")) != 0;
+    static const bool expert_split = getenv("GGML_MOE_CACHE_EXPERT_SPLIT") && atoi(getenv("GGML_MOE_CACHE_EXPERT_SPLIT")) != 0;
+    static const bool layer_device = getenv("GGML_MOE_CACHE_LAYER_DEVICE")
+        ? atoi(getenv("GGML_MOE_CACHE_LAYER_DEVICE")) != 0
+        : !expert_split;
     // a guest of the session (the MTP draft): its hosted blocks run on the GPU the session tied its experts to, else on
     // the GPU of their layer's dense weights (a pipeline stage owns a session of its only GPU); without a map they went to
     // the first GPU, outside a stage's session
