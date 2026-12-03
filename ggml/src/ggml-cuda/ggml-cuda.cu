@@ -3721,7 +3721,7 @@ static bool ggml_cuda_host_ptr_pageable(const void * p) {
         (void) hipGetLastError();
         return true; // plain host memory (the model file's mapping)
     }
-    return attr.type != hipMemoryTypeDevice;  // port fix: the pinned expert staging the writeback reads is CPU-readable; bouncing it beats the raw DMA bounds-reject (ROCclr rejects pinned-crossing copies with invalid argument)
+    return attr.type != hipMemoryTypeDevice && !attr.devicePointer;
 }
 
 // A pageable host source cannot go to hipMemcpyAsync either: ROCm stages such a copy through
@@ -10300,9 +10300,9 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
 static const ggml_backend_i ggml_backend_cuda_interface = {
     /* .get_name                = */ ggml_backend_cuda_get_name,
     /* .free                    = */ ggml_backend_cuda_free,
-    /* .set_tensor_async        = */ nullptr,  // port fix: HIP async set_tensor reads host weights past the pinned staging tail (ROCclr bounds-reject on 10.x); sync path = production behaviour
+    /* .set_tensor_async        = */ ggml_backend_cuda_set_tensor_async,
     /* .get_tensor_async        = */ ggml_backend_cuda_get_tensor_async,
-    /* .set_tensor_2d_async     = */ nullptr,  // port fix: see above
+    /* .set_tensor_2d_async     = */ ggml_backend_cuda_set_tensor_2d_async,
     /* .get_tensor_2d_async     = */ ggml_backend_cuda_get_tensor_2d_async,
     /* .cpy_tensor_async        = */ ggml_backend_cuda_cpy_tensor_async,
     /* .synchronize             = */ ggml_backend_cuda_synchronize,
