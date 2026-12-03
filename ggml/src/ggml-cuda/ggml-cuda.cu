@@ -57,6 +57,7 @@
 #include "ggml-cuda/ssm-conv.cuh"
 #include "ggml-cuda/qsa-select.cuh"
 #include "ggml-cuda/qsa-decode.cuh"
+#include "ggml-cuda/tp-add-peer.cuh"
 #include "ggml-cuda/ssm-scan.cuh"
 #include "ggml-cuda/sum.cuh"
 #include "ggml-cuda/sumrows.cuh"
@@ -3229,6 +3230,15 @@ static void ggml_cuda_mul_mat_id_sum(ggml_backend_cuda_context & ctx, ggml_tenso
 }
 
 static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
+    // rocBLAS loads a Tensile code object on the first gemm of a new shape, via hipModuleLoadData.
+    // Two threads doing that at once deadlock: one holds the loader lock inside hsa_executable_freeze
+    // while its blit waits, and the other blocks on the same lock. The TP ranks submit together.
+    // The exchange waits on the host and must not hold the lock, or the peer could not publish.
+    static std::recursive_mutex module_mu;
+    std::unique_lock<std::recursive_mutex> module_lock(module_mu, std::defer_lock);
+    if (dst->op != GGML_OP_TP_ADD_PEER) {
+        module_lock.lock();
+    }
     switch (dst->op) {
         case GGML_OP_ARGMAX:
             ggml_cuda_argmax(ctx, dst);
@@ -3594,6 +3604,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             break;
         case GGML_OP_QSA_DECODE:
             ggml_cuda_op_qsa_decode(ctx, dst);
+            break;
+        case GGML_OP_TP_ADD_PEER:
+            ggml_cuda_op_tp_add_peer(ctx, dst);
             break;
         default:
             return false;
@@ -4203,6 +4216,11 @@ static bool ggml_cuda_graph_check_compability(ggml_backend_cuda_context & ctx, g
 
         if (ggml_cuda_is_view_or_noop(node)) {
             continue;
+        }
+
+        if (node->op == GGML_OP_TP_ADD_PEER) {
+            // the exchange waits on the host, which a captured graph cannot do
+            return false;
         }
 
         // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
@@ -11136,6 +11154,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return true;
         case GGML_OP_QSA_DECODE:
             return ggml_cuda_qsa_decode_supported(op);
+        case GGML_OP_TP_ADD_PEER:
+            return op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]);
 
         default:
             return false;
@@ -11452,3 +11472,14 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
 }
 
 GGML_BACKEND_DL_IMPL(ggml_backend_cuda_reg)
+
+void * ggml_cuda_host_alloc_mapped(size_t size) {
+    void * p = nullptr;
+    if (cudaSetDevice(0) != cudaSuccess) {
+        return nullptr;
+    }
+    if (cudaHostAlloc(&p, size, cudaHostAllocMapped) != cudaSuccess) {
+        return nullptr;
+    }
+    return p;
+}

@@ -29,13 +29,17 @@ def build_text(n_tokens):
 
 def ask(url, key, prompt, steps, n_probs):
     body = json.dumps({"prompt": prompt, "temperature": 0, "n_predict": steps,
-                       "cache_prompt": False, "probables": True, "n_probs": n_probs}).encode()
+                       "cache_prompt": False, "n_probs": n_probs}).encode()
     req = urllib.request.Request(url, data=body, headers={
         "Authorization": "Bearer " + key, "Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=300) as r:
         return json.load(r)
 
 def distributions(resp, steps, n_probs):
+    # this server: completion_probabilities[step].top_logprobs[{id, logprob}]; keyed by token id
+    steps_lp = resp.get("completion_probabilities")
+    if isinstance(steps_lp, list) and steps_lp:
+        return [{str(e["id"]): math.exp(e["logprob"]) for e in st.get("top_logprobs", [])} for st in steps_lp[:steps]]
     content = resp.get("content")
     if not isinstance(content, list) or not content:
         return None
@@ -85,6 +89,7 @@ def compare(a, b):
     by_a = {x["pos"]: x["dists"] for x in A}
     agree = tot = 0
     kls = []
+    dlp = []
     for x in B:
         da = by_a.get(x["pos"])
         if not da:
@@ -95,8 +100,11 @@ def compare(a, b):
             kb = max(x["dists"][i], key=x["dists"][i].get)
             agree += 1 if ka == kb else 0
             kls.append(kl(da[i], x["dists"][i]))
-    print("argmax agreement %d/%d = %.3f, mean KL %.4f, max KL %.4f" % (
-        agree, tot, agree / max(tot, 1), sum(kls) / max(len(kls), 1), max(kls) if kls else 0.0))
+            for k in set(da[i]) & set(x["dists"][i]):
+                dlp.append(abs(math.log(max(da[i][k], 1e-30)) - math.log(max(x["dists"][i][k], 1e-30))))
+    print("argmax agreement %d/%d = %.3f, mean KL %.4f, max KL %.4f, mean |dlogprob| %.4f (max %.4f, %d shared)" % (
+        agree, tot, agree / max(tot, 1), sum(kls) / max(len(kls), 1), max(kls) if kls else 0.0,
+        sum(dlp) / max(len(dlp), 1), max(dlp) if dlp else 0.0, len(dlp)))
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()

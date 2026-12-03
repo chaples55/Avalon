@@ -1,4 +1,5 @@
 #include "ops.h"
+#include <cstdio>
 
 #include "ggml-cpu.h"
 #include "ggml-impl.h"

@@ -11,6 +11,9 @@
 #include "ggml-cpp.h"
 #include "ggml-opt.h"
 
+#include <thread>
+#include <mutex>
+#include <condition_variable>
 #include <array>
 #include <map>
 #include <vector>
@@ -337,6 +340,22 @@ private:
     // the outputs), stage_first the first (the layers before, the embeddings); between them the layers' output of each
     // ubatch, written on the first stage's device (stage_out) and copied to this one's (stage_in), two of each in turn
     std::unique_ptr<llama_context> stage_first;
+    // tensor-parallel decode (LLAMA_TP=1, plan T1): rank 1, a child context over all layers on the
+    // second device, run in lockstep by decode(). Slicing (T2) and exchange (T3) land on top.
+    llama_model * tp_model1 = nullptr;    // owned by process-global g_tp_rank1_owned below
+    llama_context * tp_rank1 = nullptr;   // shared rank-1 ctx, constructed once per process
+    // concurrent rank-1 execution (plan T3): the exchange kernels rendezvous mid-graph, so
+    // both ranks' ubatches must run at the same time
+    std::thread              tp_thread;
+    std::mutex               tp_mtx;
+    std::condition_variable  tp_cv;
+    bool                     tp_have  = false;
+    bool                     tp_finished = false;   // rank 1 has returned from this ubatch
+    bool                     tp_ok       = false;   // ... and succeeded
+    bool                     tp_quit  = false;
+    bool                     tp_first = true;
+    const llama_ubatch *     tp_ub    = nullptr;
+    llama_memory_context_ptr tp_m1_worker;
     ggml_context_ptr        stage_ctx;
     ggml_backend_buffer_ptr stage_buf_out[2];
     ggml_backend_buffer_ptr stage_buf_in[2];

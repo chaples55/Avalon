@@ -27,6 +27,14 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+extern "C" void llama_tp_set_rank(int r);
+extern "C" void llama_tp_check(void);
+
+
+static bool g_tp_child_built = false;   // recursion guard: the rank-1 child ctx must not build i
+static std::unique_ptr<llama_model>   g_tp_rank1_model;   // rank-1 model, owned once per process
+static std::unique_ptr<llama_context> g_tp_rank1_ctx;    // rank-1 child ctx, owned once per processts own rank-1
+
 
 //
 // llama_context
@@ -178,11 +186,17 @@ llama_context::llama_context(
     // stage of a pipeline (the second GPU's layers, the head, the outputs) and makes the first (the first GPU's layers,
     // the embeddings) once its own memory exists. Each stage has its device, its memory, its scheduler and its graphs;
     // prefill +27 to +45 % over the layer split at 19k to 120k, generation equal (2 x A4000)
+    // tensor-parallel decode (plan T1): off by default; mutually exclusive with pipeline stages
+    static const bool tp_on = getenv("LLAMA_TP") && atoi(getenv("LLAMA_TP")) != 0;
+
     const llama_context_params params_orig = params;
     int32_t stage_b = 0;
     {
         static const bool stages_on = !getenv("LLAMA_STAGES") || atoi(getenv("LLAMA_STAGES")) != 0;
-        if (stages_on && params.stage_device < 0 && params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
+        if (tp_on && params.stage_device < 0 && model.devices.size() == 2 && model.arch == LLM_ARCH_QWEN4EXP) {
+            LLAMA_LOG_WARN("%s: dual-GPU layout: mode=tensor-parallel(rank2), all layers on both GPUs\n", __func__);
+        }
+        if (stages_on && !tp_on && params.stage_device < 0 && params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
                 model.devices.size() == 2 && model.arch == LLM_ARCH_QWEN4EXP) {
             for (uint32_t il = 0; il < model.hparams.n_layer(); ++il) {
                 if (model.dev_layer(il) == model.devices[1].dev) {
@@ -583,6 +597,99 @@ llama_context::llama_context(
                 }
             }
         }
+        // tensor-parallel decode (plan T1): rank 1 is a child context over all layers on the second
+        // device, run in lockstep by decode(). Until slicing (T2) and exchange (T3) exist the two ranks
+        // compute redundantly - the gate for this step is that it runs without crash or deadlock.
+        if (tp_on) {
+            llama_tp_set_rank(0);   // this thread builds rank 0's graphs (post_load no longer stamps it)
+        }
+        if (tp_on && params.tp_child == 0 && stage_b == 0 && params.stage_device < 0 &&
+                params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && true) {
+            llama_context_params pr = params_orig;
+            pr.tp_child     = 1;
+            pr.n_batch      = params.n_batch;
+            pr.n_ubatch     = params.n_ubatch;
+            pr.stage_il0    = 0;
+            pr.stage_il1    = -1;
+            pr.stage_device = -1;
+            pr.samplers     = nullptr;
+            pr.n_samplers   = 0;
+            pr.embeddings   = false;
+            pr.ctx_other    = nullptr;
+            LLAMA_LOG_INFO("%s: tensor-parallel: rank 1 loads its own sliced model on the second GPU (LLAMA_TP)\n", __func__);
+            ggml_backend_dev_t dev0 = model.devices.empty() ? nullptr : model.devices[0].dev;
+            ggml_backend_dev_t dev1 = nullptr;
+            if (dev0) {
+                ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev0);
+                size_t gpu_seen = 0;
+                for (size_t i = 0; i < ggml_backend_reg_dev_count(reg); ++i) {
+                    ggml_backend_dev_t d = ggml_backend_reg_dev_get(reg, i);
+                    if (ggml_backend_dev_type(d) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+                        continue;
+                    }
+                    if (d == dev0) {
+                        continue;
+                    }
+                    // skip any GPU already claimed by this model (it may not be the local one)
+                    bool claimed = false;
+                    for (const auto & md : model.devices) {
+                        if (md.dev == d) {
+                            claimed = true;
+                            break;
+                        }
+                    }
+                    if (claimed) {
+                        continue;
+                    }
+                    if (gpu_seen++ == 0) {   // first GPU not claimed by this model
+                        dev1 = d;
+                        break;
+                    }
+                }
+            }
+            if (!dev1) {
+
+                LLAMA_LOG_ERROR("%s: tensor-parallel: no second GPU found\n", __func__);
+            } else {
+                llama_model_params mp1 = llama_model_default_params();
+                static ggml_backend_dev_t tp_devs[2];
+                tp_devs[0] = dev1;
+                tp_devs[1] = nullptr;
+                mp1.devices   = tp_devs;
+                mp1.tensor_buft_overrides = llama_tp_buft_overrides();
+                mp1.tp_rank   = 1;
+                mp1.tp_nranks = 2;
+                if (!g_tp_rank1_model) {
+                    try {
+                        g_tp_rank1_model.reset(llama_model_load_from_file(llama_tp_model_path(), mp1));
+                    } catch (const std::exception & ex) {
+                        LLAMA_LOG_ERROR("%s: tensor-parallel: rank 1 model load threw: %s\n", __func__, ex.what());
+                    }
+                }
+                tp_model1 = g_tp_rank1_model.get();
+                // rank 1's model load ran post_load on THIS thread; restore the main
+                // thread's builder rank so rank 0's graphs stamp self_idx = 0
+                llama_tp_set_rank(0);
+                if (!tp_model1) {
+                    LLAMA_LOG_ERROR("%s: tensor-parallel: rank 1 model load failed\n", __func__);
+                } else {
+                    // the child's graph reservation runs on THIS thread: stamp the builder
+                    // as rank 1 so the cached graphs carry self_idx = 1
+                    if (!g_tp_rank1_ctx) {
+                        llama_tp_set_rank(1);
+                        g_tp_rank1_ctx.reset(new llama_context(*tp_model1, pr));
+                        llama_tp_set_rank(0);
+                    }
+                    tp_rank1 = g_tp_rank1_ctx.get();
+                    // slot reuse edits the cache (seq_rm / seq_add) through this context's memory.
+                    // rank 1 has its own cache; without the same edits its cells drift and a later
+                    // batch fails to prepare (llama_memory_stage_pair forwards every sequence op)
+                    if (tp_rank1->get_memory()) {
+                        memory.reset(new llama_memory_stage_pair(std::move(memory), tp_rank1->get_memory()));
+                    }
+                }
+            }
+        }
     }
 
     // init backends
@@ -696,6 +803,14 @@ llama_context::llama_context(
 }
 
 llama_context::~llama_context() {
+    if (tp_thread.joinable()) {
+        {
+            std::lock_guard<std::mutex> lk(tp_mtx);
+            tp_quit = true;
+        }
+        tp_cv.notify_all();
+        tp_thread.join();
+    }
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
 
@@ -1293,6 +1408,10 @@ void llama_context::synchronize() {
     }
 
     ggml_backend_sched_synchronize(sched.get());
+    if (tp_rank1) {
+        tp_rank1->synchronize();
+        llama_tp_check();
+    }
 
     // FIXME: if multiple single tokens are evaluated without a synchronization,
     // the stats will be added to the prompt evaluation stats
@@ -3099,7 +3218,70 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 }
             }
         } else {
+            llama_memory_context_ptr mctx1;
+            if (tp_rank1) {
+                // TP (plan T3): rank 1 runs the same ubatch concurrently on the second card;
+                // the exchange kernels rendezvous mid-graph, so enqueue rank 1 first
+                if (!tp_thread.joinable()) {
+                    tp_thread = std::thread([this]() {
+                        llama_tp_set_rank(1);   // thread_local rank for the exchange wraps
+                        while (true) {
+                            std::unique_lock<std::mutex> lk(tp_mtx);
+                            tp_cv.wait(lk, [this]() { return tp_have || tp_quit; });
+                            if (tp_quit) {
+                                return;
+                            }
+                            const llama_ubatch ub  = *tp_ub;
+                            auto                 m1 = std::move(tp_m1_worker);
+                            tp_have = false;
+                            lk.unlock();
+                            ggml_status st1 = GGML_STATUS_SUCCESS;
+                            const bool ok = tp_rank1->process_ubatch(ub, ctx_type_to_graph_type(cparams.ctx_type), m1.get(), st1);
+                            m1.reset();
+                            lk.lock();
+                            tp_ok       = ok;
+                            tp_finished = true;
+                            tp_cv.notify_all();
+                        }
+                    });
+                }
+                if (tp_first) {
+                    llama_tp_slots_reset();
+                    tp_first = false;
+                }
+                mctx1 = tp_rank1->memory->init_batch(*balloc, n_ubatch_cur, embd_all);
+                if (!mctx1 || llama_memory_status_is_fail(mctx1->get_status())) {
+                    LLAMA_LOG_ERROR("%s: tensor-parallel: rank 1 memory context failed\n", __func__);
+                    return -4;
+                }
+                {
+                    std::lock_guard<std::mutex> lk(tp_mtx);
+                    tp_ub         = &ubatch;
+                    tp_m1_worker  = std::move(mctx1);
+                    // rank 1 never runs decode(), which sets n_outputs: without it rank 1 crops the last layer to zero
+                    // rows and skips that layer's FFN exchange, which rank 0 then waits for
+                    tp_rank1->n_outputs = n_outputs;
+                    static const bool trace = getenv("LLAMA_TP_TRACE") && atoi(getenv("LLAMA_TP_TRACE")) != 0;
+                    if (trace) {
+                        fprintf(stderr, "tp trace: ubatch of %u tokens, %d outputs\n", ubatch.n_tokens, n_outputs);
+                    }
+                    tp_have       = true;
+                    tp_finished   = false;
+                    tp_ok         = false;
+                }
+                tp_cv.notify_all();
+            }
+
             res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+
+            if (tp_rank1) {
+                std::unique_lock<std::mutex> lk(tp_mtx);
+                tp_cv.wait(lk, [this]() { return tp_finished; });
+                if (!tp_ok) {
+                    LLAMA_LOG_ERROR("%s: tensor-parallel rank 1 failed\n", __func__);
+                    return -4;
+                }
+            }
         }
 
         // the stage buffers may move before the next graph is built (stage_buffers, a reservation): no stale view

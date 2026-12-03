@@ -1,4 +1,5 @@
 #include "llama-model.h"
+#include "llama-tp.h"
 
 #include "llama-arch.h"
 #include "llama-ext.h"
@@ -2059,6 +2060,25 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
+    // tensor-parallel (plan T2): slice the loaded tensors down to this rank, then localize the hparams
+    int tp_rank_p   = params.tp_rank;
+    int tp_nranks_p = params.tp_nranks;
+    if (tp_rank_p < 0 && getenv("LLAMA_TP") && atoi(getenv("LLAMA_TP")) != 0) {
+        // the primary model is rank 0: the flag reaches it through the environment,
+        // since model_params are assembled by the common path without TP plumbing
+        tp_rank_p   = 0;
+        tp_nranks_p = 2;
+    }
+    if (tp_rank_p >= 0 && arch == LLM_ARCH_QWEN4EXP) {
+        std::string tp_err;
+        if (!llama_tp_post_load(*this, ml, tp_rank_p, tp_nranks_p, tp_err)) {
+            throw std::runtime_error(format("tensor-parallel load failed: %s", tp_err.c_str()));
+        }
+        LLAMA_LOG_INFO("%s: tensor-parallel: rank %d of %d - heads %u/%u, gdn %u/%u, shexp %u\n",
+                __func__, params.tp_rank, params.tp_nranks, hparams.n_head(0), hparams.n_head_kv(0),
+                hparams.ssm_n_group, hparams.ssm_dt_rank, hparams.n_ff_shexp);
+    }
+
     // The PLE table in RAM: read once now, in order, with O_DIRECT into anonymous memory at its mapped address
     // (llama_mmap::make_resident), so that a prefill's rows no longer wait on the page cache or the disk (rows read at
     // random through MADV_WILLNEED: GPU idle 2.3 - 3.6 s per ubatch where the page cache held ~10 of its 35.8 GiB).
@@ -3137,6 +3157,8 @@ llama_model_params llama_model_default_params() {
         /*.no_host                     =*/ false,
         /*.no_alloc                    =*/ false,
         /*.load_mtp                    =*/ false,
+        /*.tp_rank                     =*/ -1,
+        /*.tp_nranks                   =*/ 2,
     };
 
     return result;

@@ -1,4 +1,5 @@
 #include "models.h"
+#include "llama-tp.h"
 #include "llama-impl.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
@@ -725,9 +726,9 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
         ggml_build_forward_expand(gf, cur);
 
         if (hparams.is_recr(il)) {
-            cur = build_layer_attn_linear(inp->get_recr(), cur, il);
+            cur = llama_tp_wrap(ctx0, build_layer_attn_linear(inp->get_recr(), cur, il), ubatch.n_tokens);
         } else {
-            cur = build_layer_attn(inp->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, sections, il);
+            cur = llama_tp_wrap(ctx0, build_layer_attn(inp->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, sections, il), ubatch.n_tokens);
         }
 
         if (il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
@@ -813,6 +814,7 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
 
 llama_model_qwen4exp::graph_mtp::graph_mtp(const llama_model & model, const llm_graph_params & params) :
     graph(model, params, no_build{}) {
+    tp_draft = true;   // MTP draft graph: no cross-rank exchange until T5
     GGML_ASSERT(hparams.n_layer_nextn == 1 && "qwen4exp MTP has a single block");
     ASSERT_EMBD_OR_TOKEN(ubatch);
 
@@ -947,11 +949,13 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llama_model & model, const llm_
         return;
     }
 
-    cur    = build_layer_attn(inp_hyb->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, sections, il);
+    cur    = tp_draft ? build_layer_attn(inp_hyb->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, sections, il)
+                      : llama_tp_wrap(ctx0, build_layer_attn(inp_hyb->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, sections, il), ubatch.n_tokens);
     res_hc = build_hc_combine(res_hc, cur, inject, il);
 
     // only the output rows go through the FFN when nothing reads the others (the attention above has
     // written every token's KV): a catch-up decode with no output (process()) then skips the MoE
+    tp_draft = true;   // MTP draft graph - exchanges are disabled until T5
     const bool out_early = inp_out_ids && (cparams.embeddings_nextn_masked || !cparams.embeddings_nextn);
     if (out_early) {
         const int64_t n_out = inp_out_ids->ne[0];
@@ -2217,8 +2221,26 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
 
         ffn_shexp = ggml_mul(ctx0, ffn_shexp, shared_gate);
         cb(ffn_shexp, "ffn_shexp_gated", il);
+
     }
 
+    // tensor-parallel (plan T3): the routed experts run only on rank 0 (its CPU lane), so rank 1's
+    // block output is just the sliced shared expert. T4 will partition experts by id across ranks.
+    // NOTE: this model has a shared expert in every layer; rank 1 without one would diverge - the
+    // exchange below would then add rank 0's full block output onto an un-advanced hidden.
+    // LLAMA_TP_BOTH_FFN=1 (bisect): rank 1 also runs the routed experts, so a no-slice
+    // run sums two full block outputs. The real path leaves routed experts on rank 0.
+    static const bool both_ffn = getenv("LLAMA_TP_BOTH_FFN") && atoi(getenv("LLAMA_TP_BOTH_FFN")) != 0;
+    if (llama_tp_get_rank() == 1 && !tp_draft && !both_ffn) {
+        if (ffn_shexp) {
+            cur = ffn_shexp;
+        }
+        cb(cur, "ffn_out", il);
+        if (cur->ne[1] > 0) {
+            cur = llama_tp_wrap(ctx0, cur, ubatch.n_tokens);
+        }
+        return cur;
+    }
     moe_interleave = ffn_shexp;
     ggml_tensor * moe_out =
         build_moe_ffn(cur,
@@ -2243,6 +2265,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
         cb(cur, "ffn_out", il);
     } else {
         cur = moe_out;
+    }
+
+    // tensor-parallel (plan T3): rank 0's block output (routed experts + shared expert) is the
+    // payload the other rank adds to its sliced shared expert - together the full FFN
+    // skip when the last layer cropped to zero output rows (catch-up batch): wrapping an empty
+    // tensor would normalize to one bogus row and break the hc combine
+    if (!tp_draft && cur->ne[1] > 0) {
+        
+        cur = llama_tp_wrap(ctx0, cur, ubatch.n_tokens);
     }
 
     return cur;
