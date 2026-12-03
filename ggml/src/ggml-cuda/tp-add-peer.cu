@@ -191,15 +191,54 @@ void ggml_cuda_op_tp_add_peer(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     float       * pay    = tp_pay_ptr();
     const int block = std::min(n_embd, 1024);
     const uint64_t timeout_ms = tp_timeout_ms();
+    // GGML_TP_TIME=1: GPU time of the publish and add kernels (events around each, so the layer compute
+    // before them is not included) and the host wait for the peer. One line per 96 exchanges, a full step.
+    static const bool time_on = getenv("GGML_TP_TIME") && atoi(getenv("GGML_TP_TIME")) != 0;
+    struct tp_time_acc {
+        hipEvent_t pub0 = nullptr, pub1 = nullptr, add0 = nullptr, add1 = nullptr;
+        bool add_pending = false;
+        double pub_us = 0, add_us = 0, wait_us = 0;
+        int n = 0;
+    };
+    static tp_time_acc acc[2];
+    tp_time_acc * ta = time_on ? &acc[self_idx] : nullptr;
+    if (ta && !ta->pub0) {
+        CUDA_CHECK(hipEventCreate(&ta->pub0));
+        CUDA_CHECK(hipEventCreate(&ta->pub1));
+        CUDA_CHECK(hipEventCreate(&ta->add0));
+        CUDA_CHECK(hipEventCreate(&ta->add1));
+    }
     // a batch larger than the rows the memory holds goes in chunks: both ranks see the same batch, so both chunk it
     // the same way and every chunk is one exchange round of its own
     for (int row0 = 0; row0 < n_tokens; row0 += (int) g_tp_n_max) {
         const int rows = std::min((int) g_tp_n_max, n_tokens - row0);
+        if (ta) {
+            CUDA_CHECK(hipEventRecord(ta->pub0, ctx.stream()));
+        }
         tp_publish_kernel<<<rows, block, 0, ctx.stream()>>>(self_d, seq, pay, n_embd, (int) g_tp_n_max, row0, self_idx);
         CUDA_CHECK(cudaGetLastError());
+        if (ta) {
+            CUDA_CHECK(hipEventRecord(ta->pub1, ctx.stream()));
+        }
         CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+        if (ta) {
+            float ms = 0;
+            CUDA_CHECK(hipEventElapsedTime(&ms, ta->pub0, ta->pub1));
+            ta->pub_us += (double) ms * 1000.0;
+            if (ta->add_pending) {
+                CUDA_CHECK(hipEventElapsedTime(&ms, ta->add0, ta->add1));
+                ta->add_us += (double) ms * 1000.0;
+                ta->add_pending = false;
+            }
+        }
 
         const uint64_t t0 = tp_now_ms();
+        uint64_t wait_t0_us = 0;
+        if (ta) {
+            timespec ts;
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            wait_t0_us = (uint64_t) ts.tv_sec * 1000000ull + (uint64_t) ts.tv_nsec / 1000ull;
+        }
         int bad = -1;
         uint32_t bad_mine = 0, bad_peer = 0;
         for (int r = 0; r < rows; ++r) {
@@ -227,7 +266,25 @@ void ggml_cuda_op_tp_add_peer(ggml_backend_cuda_context & ctx, ggml_tensor * dst
                 h->peer = bad_peer;
             }
         }
+        if (ta) {
+            CUDA_CHECK(hipEventRecord(ta->add0, ctx.stream()));
+        }
         tp_add_kernel<<<rows, block, 0, ctx.stream()>>>(self_d, dst_d, seq, pay, n_embd, (int) g_tp_n_max, row0, self_idx, bad < 0);
         CUDA_CHECK(cudaGetLastError());
+        if (ta) {
+            CUDA_CHECK(hipEventRecord(ta->add1, ctx.stream()));
+            ta->add_pending = true;
+            timespec ts;
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            const uint64_t now_us = (uint64_t) ts.tv_sec * 1000000ull + (uint64_t) ts.tv_nsec / 1000ull;
+            ta->wait_us += (double) now_us - (double) wait_t0_us;
+            ta->n += 1;
+            if (ta->n % 96 == 0) {
+                const double inv = 1.0 / 96.0;
+                fprintf(stderr, "tp time: rank %d  per exchange publish %.2f us, peer wait %.2f us, add %.2f us\n",
+                        self_idx, ta->pub_us * inv, ta->wait_us * inv, ta->add_us * inv);
+                ta->pub_us = ta->add_us = ta->wait_us = 0;
+            }
+        }
     }
 }
