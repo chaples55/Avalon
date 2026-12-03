@@ -6502,6 +6502,8 @@ static void moe_cache_preload(const moe_cache_session & session, moe_cache_devic
     ggml_cuda_set_device(device.logical);
     const int64_t t0 = ggml_time_us();
     size_t loaded = 0, bytes = 0, skipped = 0;
+    // plan phase 3 step 2: why ranking entries are skipped
+    int psk_tensor = 0, psk_pool = 0, psk_mapped = 0, psk_reserved = 0, psk_noslot = 0;
     std::vector<int> installed;   // (pool, slot) in ranking order, pushed to the LRU's cold end at the end
     std::vector<moe_cache_pool *> installed_pool;
     std::vector<std::pair<moe_expert_arena *, int>> arena_held;
@@ -6540,21 +6542,25 @@ static void moe_cache_preload(const moe_cache_session & session, moe_cache_devic
         const auto l = device.layers.find(layer_number);
         if (l == device.layers.end() || l->second.shape < 0 || expert >= l->second.n_expert) {
             skipped++;
+            psk_tensor++;
             continue;
         }
         const moe_cache_layer & layer = l->second;
         const int pool_index = device.shapes[layer.shape].pool;
         if (pool_index < 0 || pool_index >= (int) device.pools.size()) {
             skipped++;
+            psk_pool++;
             continue;
         }
         moe_cache_pool & pool = *device.pools[pool_index];
         const moe_cache_key key{layer.tensor[MOE_ROLE_GATE], expert};
         device.ranking.push_back({pool_index, key, device.ranking_src[i].share});
         if (pool.map.count(key)) {
+            psk_mapped++;
             continue;
         }
         if (pool_left[(size_t) pool_index] <= 0) {
+            psk_reserved++;
             continue;   // PRELOAD_FREE: the rest of this pool stays free
         }
         // first the entries no loan takes (the hottest experts there), then the prefetch zone: a short prompt's
@@ -6585,6 +6591,7 @@ static void moe_cache_preload(const moe_cache_session & session, moe_cache_devic
             pool.free_slots.erase(pool.free_slots.begin() + zone_f);
         }
         if (s < 0) {
+            psk_noslot++;
             continue;
         }
         char * dst = moe_cache_slot_ptr(pool, s);
@@ -6648,6 +6655,8 @@ static void moe_cache_preload(const moe_cache_session & session, moe_cache_devic
     device.preload_us = ggml_time_us() - t0;
     MOE_CACHE_LOG("[moe-cache] CUDA%d preload: %zu experts (%.2f GiB) from %s in %.2f s, %zu of %u pairs outside the model\n",
             device.physical, loaded, bytes / 1073741824.0, path, (ggml_time_us() - t0) / 1e6, skipped, n_ranked);
+    GGML_LOG_INFO("[moe-cache] CUDA%d preload skips: tensor-not-found=%d pool-not-found=%d already-mapped=%d reserved-free=%d no-slot=%d\n",
+            device.physical, psk_tensor, psk_pool, psk_mapped, psk_reserved, psk_noslot);
 }
 
 // the model's host expert bytes and cards (moe-ram-budget.h): kept until the first card of the process decides, ignored after
