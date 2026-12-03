@@ -350,8 +350,12 @@ struct server_slot {
 
     server_prompt prompt;
 
-    bool prompt_save(server_prompt_cache & prompt_cache) const {
+    bool prompt_save(server_prompt_cache & prompt_cache, int lcp_incoming = -1) const {
         if (prompt.tokens.size() == 0) {
+            return false;
+        }
+
+        if (!prompt_cache.should_park(prompt.tokens.size(), lcp_incoming)) {
             return false;
         }
 
@@ -1628,14 +1632,15 @@ private:
         }
 
         if (params_base.cache_ram_mib != 0) {
-            if (params_base.cache_ram_mib < 0) {
-                SRV_TRC("prompt cache is enabled, size limit: %s\n", "no limit");
-            } else {
-                SRV_TRC("prompt cache is enabled, size limit: %d MiB\n", params_base.cache_ram_mib);
-            }
-            SRV_TRC("%s", "use `--cache-ram 0` to disable the prompt cache\n");
+            SRV_INF("prompt cache enabled: limit=%d MiB, min_tokens=%d, park_gain=%d, slots=%d, headroom=%d MiB, park_ckpts=%d\n",
+                    params_base.cache_ram_mib, params_base.cache_ram_min_tokens, params_base.cache_ram_park_gain,
+                    params_base.cache_ram_slots, params_base.cache_ram_headroom_mib, params_base.cache_ram_park_checkpoints);
 
-            prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx);
+            prompt_cache = std::make_unique<server_prompt_cache>(
+                    params_base.cache_ram_mib, n_ctx,
+                    params_base.cache_ram_min_tokens, params_base.cache_ram_park_gain,
+                    params_base.cache_ram_slots, params_base.cache_ram_headroom_mib,
+                    params_base.cache_ram_park_checkpoints);
         } else {
             SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
         }
@@ -1879,15 +1884,22 @@ private:
             }
 
             if (ret != nullptr) {
-                const float f_keep = (f_sim_best*task.tokens.size()) / ret->prompt.tokens.size();
+                const size_t lcp_live = ret->prompt.tokens.get_common_prefix(task.tokens);
+                const float f_keep = float(lcp_live) / ret->prompt.tokens.size();
+                const size_t unique_tail = ret->prompt.tokens.size() > lcp_live ? (ret->prompt.tokens.size() - lcp_live) : 0;
 
                 if (task.id_slot == -1) {
-                    SLT_INF(*ret, "selected slot by LCP similarity, f_sim_best = %.3f (> %.3f thold), f_keep = %.3f\n",
-                            f_sim_best, slot_prompt_similarity, f_keep);
+                    SLT_INF(*ret, "selected slot by LCP similarity, f_sim_best = %.3f (> %.3f thold), f_keep = %.3f (lcp = %zu)\n",
+                            f_sim_best, slot_prompt_similarity, f_keep, lcp_live);
                 }
 
-                // if we are about to lose a large portion of the existing context - save it in the prompt cache
-                if (f_keep < 0.5f) {
+                // Trigger cache park/lookup whenever:
+                // 1) losing >50% of live context (original rule), OR
+                // 2) a parked conversation has a strictly longer LCP than the live slot (shared-prefix fix), OR
+                // 3) outgoing slot has >= park_gain unique tokens beyond incoming LCP
+                if (f_keep < 0.5f ||
+                    (prompt_cache && prompt_cache->has_better_match(task.tokens, (int) lcp_live)) ||
+                    (prompt_cache && prompt_cache->park_gain > 0 && unique_tail >= prompt_cache->park_gain)) {
                     update_cache = true;
                 }
             }
@@ -1928,7 +1940,8 @@ private:
 
                 const int64_t t_start = ggml_time_us();
 
-                ret->prompt_save(*prompt_cache);
+                const int lcp_incoming = (int) ret->prompt.tokens.get_common_prefix(task.tokens);
+                ret->prompt_save(*prompt_cache, lcp_incoming);
 
                 if (!ret->prompt_load(*prompt_cache, task.tokens)) {
                     ret->prompt_clear();
@@ -3112,6 +3125,9 @@ private:
                     res->metrics             = metrics;
                     if (ctx_tgt) {
                         res->report = llama_get_memory_report(ctx_tgt);
+                    }
+                    if (prompt_cache) {
+                        res->prompt_cache_stats = prompt_cache->get_stats();
                     }
 
                     if (task.metrics_reset_bucket) {
