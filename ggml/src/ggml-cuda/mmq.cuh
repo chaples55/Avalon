@@ -1819,9 +1819,19 @@ int ggml_cuda_moe_block_grouped_host(ggml_backend_cuda_context & ctx, const ggml
 // after the stream's synchronization (the prefill's expert ring, moe-cache.cu)
 #include <functional>
 #include <vector>
+struct ggml_cuda_moe_prefill_split_cb {
+    const uint8_t * skip_expert = nullptr;
+    std::function<void(const void * x16_dev, const int32_t * ids_dst_dev, const int32_t * ids_src1_dev,
+                       const float * wr_dev, const std::vector<int32_t> & hb, int64_t n_tok, int n_used,
+                       ggml_type type_gu, ggml_type type_d, size_t row_gu, size_t row_d,
+                       cudaStream_t stream0)> start_peer;
+    std::function<void(void * scratch_f16_dev, float * down_dev, int64_t down_stride,
+                       int64_t n_tok, cudaStream_t stream0)> merge_peer;
+};
 int ggml_cuda_moe_block_grouped_xe(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i, int G,
         const std::vector<uint64_t> * xe, std::function<void(int64_t)> * before, std::function<void(int64_t)> * after,
-        std::function<void()> * synced, std::vector<int32_t> * bounds = nullptr, cudaStream_t * group_stream = nullptr);
+        std::function<void()> * synced, std::vector<int32_t> * bounds = nullptr, cudaStream_t * group_stream = nullptr,
+        const ggml_cuda_moe_prefill_split_cb * split_cb = nullptr);
 // GGML_CUDA_MOE_GROUPED_STREAMS=2: the grouped block's groups alternate between two streams (2), else one (1); with two
 // the hooks run on the group's stream (*group_stream) and a group's done event covers that stream's groups only
 int ggml_cuda_moe_grouped_streams();

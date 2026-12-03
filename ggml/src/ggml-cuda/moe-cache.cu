@@ -872,13 +872,20 @@ static bool moe_cache_budget_register(moe_cache_session & session) {
     std::vector<moe_cache_device *> registered;
     try {
         registered.reserve(session.devices.size());
+        static const bool prefill_split_reserve =
+            (getenv("GGML_MOE_CACHE_EXPERT_SPLIT") && atoi(getenv("GGML_MOE_CACHE_EXPERT_SPLIT")) != 0) &&
+            (!getenv("GGML_MOE_PREFILL_SPLIT") || atoi(getenv("GGML_MOE_PREFILL_SPLIT")) != 0);
         for (const auto & device_ptr : session.devices) {
             moe_cache_device & device = *device_ptr;
             moe_cache_physical_budget & state = g_physical_budgets[device.physical];
-            const size_t reserve_bytes = moe_cache_platform_reserve_bytes(ggml_moe_cache_effective_reserve_bytes(
+            size_t reserve_bytes = moe_cache_platform_reserve_bytes(ggml_moe_cache_effective_reserve_bytes(
                     session.config.reserve_explicit,
                     session.config.reserve_mb << 20,
                     device.automatic_reserve_bytes));
+            if (prefill_split_reserve && device.logical > 0) {
+                // Leave ~1 GiB on peer GPU1 for dual-GPU prefill workspace (~534 MiB at 32K) + decode headroom
+                reserve_bytes = std::max<size_t>(reserve_bytes, 1024ull * 1024 * 1024);
+            }
             state.reserves.insert(reserve_bytes);
             state.participants++;
             device.budget_registered = true;
@@ -12244,6 +12251,514 @@ bool ggml_cuda_moe_ring_takes(ggml_backend_cuda_context & ctx, const ggml_tensor
     return false;
 }
 
+
+// ============================================================================
+// Dual-GPU Expert-Split Prefill (GGML_MOE_PREFILL_SPLIT)
+// ============================================================================
+bool ggml_cuda_moe_f16_applies(int cc, const ggml_tensor * wg, const ggml_tensor * wd);
+size_t ggml_cuda_moe_f16_bytes(int64_t n_tok, int64_t rows, int64_t n_expert);
+int64_t ggml_cuda_moe_f16_h_rows(int64_t n_tok, int64_t rows);
+void ggml_cuda_moe_f16_begin(char * buf, const float * x, int64_t x_stride, int64_t n_tok, int64_t rows,
+        const std::vector<int32_t> & bounds, std::vector<int32_t> & tile_first, cudaStream_t stream,
+        const uint8_t * skip_expert = nullptr, void * tiles_pin = nullptr, size_t tiles_pin_bytes = 0, bool do_act = true);
+void ggml_cuda_moe_f16_group(char * buf, int64_t n_tok, int64_t rows, int64_t n_expert, const std::vector<int32_t> & tile_first,
+        int64_t e0, int64_t e1, ggml_type type_gu, ggml_type type_d, const uint64_t * xe, size_t row_gu, size_t row_d,
+        const int32_t * ids, int n_used, float * down, int64_t down_stride, const float * sum_w, cudaStream_t stream,
+        float * const * down_pieces = nullptr, const int64_t * down_piece_rows = nullptr,
+        const int32_t * down_piece_ids = nullptr, int64_t h_row0 = 0);
+void ggml_cuda_moe_f16_combine_part(float * const * pieces, const int64_t * piece_rows, const float * w, const int32_t * inv, int64_t lo,
+        int64_t hi, bool first, int64_t n_tok, int n_used, int64_t n, float * out, int64_t out_stride, cudaStream_t stream,
+        const int32_t * row_idx = nullptr);
+void ggml_cuda_moe_f16_f32_to_f16(const float * src, int64_t src_stride, void * dst, int64_t n_tok,
+        int64_t n_embd, cudaStream_t stream);
+void ggml_cuda_moe_f16_add_to_f32(const void * src, float * dst, int64_t dst_stride, int64_t n_tok,
+        int64_t n_embd, cudaStream_t stream);
+void ggml_cuda_moe_f16_compact_rows(int32_t * idx, const int32_t * bounds_dev, const int32_t * expert_base_dev,
+        int n_expert, cudaStream_t stream);
+void ggml_cuda_moe_f16_pack_q8(const void * src, int64_t src_stride, bool src_f16, void * dst,
+        int64_t n_tok, int64_t n_embd, cudaStream_t stream);
+void ggml_cuda_moe_f16_unpack_q8(const void * src, void * dst_f16, int64_t n_tok, int64_t n_embd,
+        cudaStream_t stream);
+void ggml_cuda_moe_f16_add_q8_to_f32(const void * src, float * dst, int64_t dst_stride, int64_t n_tok,
+        int64_t n_embd, cudaStream_t stream);
+
+struct moe_prefill_peer_state {
+    static constexpr int C = 8;
+    static constexpr size_t Q8_ROW_BYTES = (2560 / 32) * 36; // 2880 B/tok vs 5120 B/tok FP16 (43.75% smaller)
+    static constexpr size_t F16_ROW_BYTES = 2560 * 2;        // 5120 B/tok
+    static constexpr int64_t D1_PASS_ROWS = 56000;           // ~273 MiB FP16 drows buffer -> <=2 passes at 32K
+
+    int dev0 = -1;
+    int dev1 = -1;
+    bool ok = false;
+    bool use_q8 = false;
+
+    // GPU0 resources
+    cudaStream_t s0_d2h = nullptr;
+    cudaStream_t s0_h2d = nullptr;
+    cudaEvent_t ev0_x16_ready = nullptr;
+    cudaEvent_t ev0_y_h2d_done = nullptr;
+    bool have_prev_y_ev = false;
+    cudaEvent_t ev0_meta_d2h = nullptr;
+    cudaEvent_t ev0_x_d2h[C] = {};
+    cudaEvent_t ev0_y_h2d[C] = {};
+    // GPU0 staging buffers (small: Q8 pack buffer + overlapped y receive buffer)
+    char * d0_q8_x = nullptr;
+    char * d0_y_buf = nullptr;
+    int64_t dev0_cap_tok = 0;
+
+    // GPU0 GPU-side timing events (GGML_MOE_PREFILL_SPLIT_TIMING=1)
+    cudaEvent_t ev0_t_start = nullptr;
+    cudaEvent_t ev0_t_moe_end = nullptr;
+    cudaEvent_t ev0_t_merge_end = nullptr;
+
+    // GPU1 resources
+    cudaStream_t s1_copy = nullptr;
+    cudaStream_t s1_comp = nullptr;
+    cudaEvent_t ev1_in_ready = nullptr;
+    cudaEvent_t ev1_x_h2d[C] = {};
+    cudaEvent_t ev1_cast[C] = {};
+    cudaEvent_t ev1_y_d2h[C] = {};
+
+    // Pinned host staging (reused for x out and y back)
+    char * h_act = nullptr;
+    int32_t * h_ids = nullptr;
+    int32_t * h_inv = nullptr;
+    float * h_wr = nullptr;
+    uint64_t * h_xe1 = nullptr;
+    int32_t * h_bounds = nullptr;
+    int32_t * h_exp_base = nullptr;
+    char * h_tiles1 = nullptr;
+    size_t h_tiles1_bytes = 0;
+    int64_t host_cap_tok = 0;
+    int64_t host_cap_rows = 0;
+    int64_t host_cap_exp = 0;
+
+    // GPU1 device workspace
+    char * d1_f16_buf = nullptr;
+    size_t d1_f16_bytes = 0;
+    char * d1_q8_buf = nullptr; // used when use_q8=true (reused for x_q8 in & y_q8 out)
+    float * d1_y32 = nullptr;
+    char * d1_drows16 = nullptr; // zero-atomic FP16 down rows buffer (D1_PASS_ROWS * 2560 * 2 B = 273 MiB)
+    size_t d1_drows_bytes = 0;
+    int32_t * d1_row_idx = nullptr;
+    int32_t * d1_ids = nullptr;
+    int32_t * d1_inv = nullptr;
+    float * d1_wr = nullptr;
+    uint64_t * d1_xe = nullptr;
+    int32_t * d1_bounds = nullptr;
+    int32_t * d1_exp_base = nullptr;
+    int64_t dev1_cap_tok = 0;
+    int64_t dev1_cap_rows = 0;
+    int64_t dev1_cap_exp = 0;
+
+    // Worker synchronization
+    std::mutex mu;
+    std::condition_variable cv_work;
+    std::condition_variable cv_done;
+    std::thread worker;
+    bool job_ready = false;
+    bool job_done = true;
+    std::atomic<int> y_ready_chunk{-1};
+
+    // Active job parameters
+    std::vector<int32_t> job_hb;
+    std::vector<uint8_t> job_skip1;
+    int64_t job_n_tok = 0;
+    int64_t job_rows = 0;
+    int64_t job_n_expert = 0;
+    int job_n_used = 0;
+    int job_n_e1 = 0;
+    ggml_type job_type_gu = GGML_TYPE_COUNT;
+    ggml_type job_type_d = GGML_TYPE_COUNT;
+    size_t job_row_gu = 0;
+    size_t job_row_d = 0;
+
+    // Timing diagnostics
+    int64_t t_blocks = 0;
+    int64_t t_start_us = 0;
+    double acc_x_ms = 0, acc_comp_ms = 0, acc_y_ms = 0, acc_merge_wait_ms = 0, acc_total_ms = 0;
+    double acc_gpu0_moe_ms = 0, acc_gpu0_all_ms = 0;
+    int64_t acc_e1 = 0;
+
+    size_t row_bytes() const { return use_q8 ? Q8_ROW_BYTES : F16_ROW_BYTES; }
+
+    bool init(int d0, int d1) {
+        if (ok && dev0 == d0 && dev1 == d1) {
+            return true;
+        }
+        dev0 = d0;
+        dev1 = d1;
+        use_q8 = !getenv("GGML_MOE_PREFILL_SPLIT_Q8") || atoi(getenv("GGML_MOE_PREFILL_SPLIT_Q8")) != 0;
+        int prev_dev = ggml_cuda_get_device();
+
+        ggml_cuda_set_device(dev0);
+        CUDA_CHECK(cudaStreamCreateWithFlags(&s0_d2h, cudaStreamNonBlocking));
+        CUDA_CHECK(cudaStreamCreateWithFlags(&s0_h2d, cudaStreamNonBlocking));
+        CUDA_CHECK(cudaEventCreateWithFlags(&ev0_x16_ready, cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&ev0_y_h2d_done, cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&ev0_meta_d2h, cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&ev0_t_start, 0));
+        CUDA_CHECK(cudaEventCreateWithFlags(&ev0_t_moe_end, 0));
+        CUDA_CHECK(cudaEventCreateWithFlags(&ev0_t_merge_end, 0));
+        for (int c = 0; c < C; c++) {
+            CUDA_CHECK(cudaEventCreateWithFlags(&ev0_x_d2h[c], cudaEventDisableTiming));
+            CUDA_CHECK(cudaEventCreateWithFlags(&ev0_y_h2d[c], cudaEventDisableTiming));
+        }
+
+        ggml_cuda_set_device(dev1);
+        CUDA_CHECK(cudaStreamCreateWithFlags(&s1_copy, cudaStreamNonBlocking));
+        CUDA_CHECK(cudaStreamCreateWithFlags(&s1_comp, cudaStreamNonBlocking));
+        CUDA_CHECK(cudaEventCreateWithFlags(&ev1_in_ready, cudaEventDisableTiming));
+        for (int c = 0; c < C; c++) {
+            CUDA_CHECK(cudaEventCreateWithFlags(&ev1_x_h2d[c], cudaEventDisableTiming));
+            CUDA_CHECK(cudaEventCreateWithFlags(&ev1_cast[c], cudaEventDisableTiming));
+            CUDA_CHECK(cudaEventCreateWithFlags(&ev1_y_d2h[c], cudaEventDisableTiming));
+        }
+
+        ggml_cuda_set_device(prev_dev);
+        worker = std::thread([this]() { this->worker_loop(); });
+        ok = true;
+        GGML_LOG_WARN("[moe-prefill-split] initialized dev%d -> dev%d (transport=%s, drows16=on, async_s0_h2d=on)\n",
+            dev0, dev1, use_q8 ? "Q8" : "FP16");
+        return true;
+    }
+
+    bool ensure_dev0_host(int64_t n_tok, int64_t rows, int64_t n_expert) {
+        const size_t rb = row_bytes();
+        if (n_tok > host_cap_tok) {
+            if (h_act) { CUDA_CHECK(cudaFreeHost(h_act)); h_act = nullptr; }
+            if (cudaMallocHost((void **) &h_act, (size_t) n_tok * rb) != cudaSuccess) {
+                (void) cudaGetLastError();
+                host_cap_tok = 0;
+                return false;
+            }
+            host_cap_tok = n_tok;
+        }
+        if (n_tok > dev0_cap_tok) {
+            if (d0_q8_x)  { CUDA_CHECK(cudaFree(d0_q8_x));  d0_q8_x  = nullptr; }
+            if (d0_y_buf) { CUDA_CHECK(cudaFree(d0_y_buf)); d0_y_buf = nullptr; }
+            if (use_q8) {
+                if (cudaMalloc((void **) &d0_q8_x, (size_t) n_tok * Q8_ROW_BYTES) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    dev0_cap_tok = 0;
+                    return false;
+                }
+            }
+            // Overlapped GPU0 receive buffer (90 MiB in Q8 or 160 MiB in FP16; falls back gracefully if OOM)
+            if (cudaMalloc((void **) &d0_y_buf, (size_t) n_tok * rb) != cudaSuccess) {
+                (void) cudaGetLastError();
+                d0_y_buf = nullptr;
+            }
+            dev0_cap_tok = n_tok;
+        }
+        if (rows > host_cap_rows) {
+            if (h_ids) { CUDA_CHECK(cudaFreeHost(h_ids)); h_ids = nullptr; }
+            if (h_inv) { CUDA_CHECK(cudaFreeHost(h_inv)); h_inv = nullptr; }
+            if (h_wr)  { CUDA_CHECK(cudaFreeHost(h_wr));  h_wr  = nullptr; }
+            if (cudaMallocHost((void **) &h_ids, (size_t) rows * sizeof(int32_t)) != cudaSuccess ||
+                cudaMallocHost((void **) &h_inv, (size_t) rows * sizeof(int32_t)) != cudaSuccess ||
+                cudaMallocHost((void **) &h_wr,  (size_t) rows * sizeof(float))   != cudaSuccess) {
+                (void) cudaGetLastError();
+                host_cap_rows = 0;
+                return false;
+            }
+            host_cap_rows = rows;
+        }
+        if (n_expert > host_cap_exp) {
+            if (h_xe1)      { CUDA_CHECK(cudaFreeHost(h_xe1));      h_xe1      = nullptr; }
+            if (h_bounds)   { CUDA_CHECK(cudaFreeHost(h_bounds));   h_bounds   = nullptr; }
+            if (h_exp_base) { CUDA_CHECK(cudaFreeHost(h_exp_base)); h_exp_base = nullptr; }
+            if (cudaMallocHost((void **) &h_xe1,      (size_t) 3 * n_expert * sizeof(uint64_t))    != cudaSuccess ||
+                cudaMallocHost((void **) &h_bounds,   (size_t) (n_expert + 1) * sizeof(int32_t))   != cudaSuccess ||
+                cudaMallocHost((void **) &h_exp_base, (size_t) n_expert * sizeof(int32_t))         != cudaSuccess) {
+                (void) cudaGetLastError();
+                host_cap_exp = 0;
+                return false;
+            }
+            host_cap_exp = n_expert;
+        }
+        const size_t need_tiles = (size_t) (rows / 128 + n_expert + 16) * 16;
+        if (need_tiles > h_tiles1_bytes) {
+            if (h_tiles1) { CUDA_CHECK(cudaFreeHost(h_tiles1)); h_tiles1 = nullptr; }
+            if (cudaMallocHost((void **) &h_tiles1, need_tiles) != cudaSuccess) {
+                (void) cudaGetLastError();
+                h_tiles1_bytes = 0;
+                return false;
+            }
+            h_tiles1_bytes = need_tiles;
+        }
+        return true;
+    }
+
+    bool ensure_dev1(int64_t n_tok, int64_t rows, int64_t n_expert) {
+        const size_t need_f16 = ggml_cuda_moe_f16_bytes(n_tok, rows, n_expert) + 256;
+        if (need_f16 > d1_f16_bytes) {
+            if (d1_f16_buf) { CUDA_CHECK(cudaFree(d1_f16_buf)); d1_f16_buf = nullptr; }
+            if (cudaMalloc((void **) &d1_f16_buf, need_f16) != cudaSuccess) {
+                (void) cudaGetLastError();
+                d1_f16_bytes = 0;
+                return false;
+            }
+            d1_f16_bytes = need_f16;
+        }
+        if (n_tok > dev1_cap_tok) {
+            if (d1_y32)    { CUDA_CHECK(cudaFree(d1_y32));    d1_y32    = nullptr; }
+            if (d1_q8_buf) { CUDA_CHECK(cudaFree(d1_q8_buf)); d1_q8_buf = nullptr; }
+            if (cudaMalloc((void **) &d1_y32, (size_t) n_tok * 2560 * sizeof(float)) != cudaSuccess) {
+                (void) cudaGetLastError();
+                dev1_cap_tok = 0;
+                return false;
+            }
+            if (use_q8) {
+                if (cudaMalloc((void **) &d1_q8_buf, (size_t) n_tok * Q8_ROW_BYTES) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    dev1_cap_tok = 0;
+                    return false;
+                }
+            }
+            dev1_cap_tok = n_tok;
+        }
+        if (!d1_drows16) {
+            const size_t need_drows = (size_t) D1_PASS_ROWS * 2560 * 2 + 256;
+            if (cudaMalloc((void **) &d1_drows16, need_drows) == cudaSuccess) {
+                d1_drows_bytes = need_drows;
+            } else {
+                (void) cudaGetLastError();
+                d1_drows16 = nullptr;
+                d1_drows_bytes = 0;
+            }
+        }
+        if (rows > dev1_cap_rows) {
+            if (d1_ids)     { CUDA_CHECK(cudaFree(d1_ids));     d1_ids     = nullptr; }
+            if (d1_inv)     { CUDA_CHECK(cudaFree(d1_inv));     d1_inv     = nullptr; }
+            if (d1_wr)      { CUDA_CHECK(cudaFree(d1_wr));      d1_wr      = nullptr; }
+            if (d1_row_idx) { CUDA_CHECK(cudaFree(d1_row_idx)); d1_row_idx = nullptr; }
+            if (cudaMalloc((void **) &d1_ids,     (size_t) rows * sizeof(int32_t)) != cudaSuccess ||
+                cudaMalloc((void **) &d1_inv,     (size_t) rows * sizeof(int32_t)) != cudaSuccess ||
+                cudaMalloc((void **) &d1_wr,      (size_t) rows * sizeof(float))   != cudaSuccess ||
+                cudaMalloc((void **) &d1_row_idx, (size_t) rows * sizeof(int32_t)) != cudaSuccess) {
+                (void) cudaGetLastError();
+                dev1_cap_rows = 0;
+                return false;
+            }
+            dev1_cap_rows = rows;
+        }
+        if (n_expert > dev1_cap_exp) {
+            if (d1_xe)       { CUDA_CHECK(cudaFree(d1_xe));       d1_xe       = nullptr; }
+            if (d1_bounds)   { CUDA_CHECK(cudaFree(d1_bounds));   d1_bounds   = nullptr; }
+            if (d1_exp_base) { CUDA_CHECK(cudaFree(d1_exp_base)); d1_exp_base = nullptr; }
+            if (cudaMalloc((void **) &d1_xe,       (size_t) 3 * n_expert * sizeof(uint64_t))  != cudaSuccess ||
+                cudaMalloc((void **) &d1_bounds,   (size_t) (n_expert + 1) * sizeof(int32_t)) != cudaSuccess ||
+                cudaMalloc((void **) &d1_exp_base, (size_t) n_expert * sizeof(int32_t))       != cudaSuccess) {
+                (void) cudaGetLastError();
+                dev1_cap_exp = 0;
+                return false;
+            }
+            dev1_cap_exp = n_expert;
+        }
+        return true;
+    }
+
+    void worker_loop() {
+        ggml_cuda_set_device(dev1);
+        static const bool timing = getenv("GGML_MOE_PREFILL_SPLIT_TIMING") && atoi(getenv("GGML_MOE_PREFILL_SPLIT_TIMING")) != 0;
+        const size_t rb = row_bytes();
+        for (;;) {
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv_work.wait(lk, [this]() { return job_ready; });
+                job_ready = false;
+            }
+            const int64_t tw0 = timing ? ggml_time_us() : 0;
+            const int64_t n_tok = job_n_tok;
+            const int64_t rows = job_rows;
+            const int64_t n_expert = job_n_expert;
+
+            const bool dev_ok = ensure_dev1(n_tok, rows, n_expert);
+            if (!dev_ok) {
+                GGML_LOG_ERROR("[moe-prefill-split] GPU%d workspace OOM for n_tok=%lld\n", dev1, (long long) n_tok);
+                memset(h_act, 0, (size_t) n_tok * rb);
+                y_ready_chunk.store(C - 1, std::memory_order_release);
+                std::lock_guard<std::mutex> lk(mu);
+                job_done = true;
+                cv_done.notify_one();
+                continue;
+            }
+
+            char * f16_aligned = (char *) (((uintptr_t) d1_f16_buf + 63) & ~(uintptr_t) 63);
+            const bool use_drows = (d1_drows16 != nullptr) && (n_tok <= D1_PASS_ROWS);
+
+            // Build pass plan on CPU for zero-atomic drows16
+            std::vector<int64_t> pass_e;
+            if (use_drows) {
+                pass_e.push_back(0);
+                int64_t cur = 0;
+                for (int64_t e = 0; e < n_expert; e++) {
+                    if (job_skip1[e]) {
+                        h_exp_base[e] = -1;
+                        continue;
+                    }
+                    const int64_t nr = job_hb[e + 1] - job_hb[e];
+                    if (cur > 0 && cur + nr > D1_PASS_ROWS) {
+                        pass_e.push_back(e);
+                        cur = 0;
+                    }
+                    h_exp_base[e] = (int32_t) cur;
+                    cur += nr;
+                }
+                pass_e.push_back(n_expert);
+                memcpy(h_bounds, job_hb.data(), (size_t) (n_expert + 1) * sizeof(int32_t));
+            } else {
+                CUDA_CHECK(cudaMemsetAsync(d1_y32, 0, (size_t) n_tok * 2560 * sizeof(float), s1_comp));
+            }
+
+            // Copy expert address table, bounds/base, and tiles1 on s1_copy
+            CUDA_CHECK(cudaMemcpyAsync(d1_xe, h_xe1, (size_t) 3 * n_expert * sizeof(uint64_t), cudaMemcpyHostToDevice, s1_copy));
+            if (use_drows) {
+                CUDA_CHECK(cudaMemcpyAsync(d1_bounds,   h_bounds,   (size_t) (n_expert + 1) * sizeof(int32_t), cudaMemcpyHostToDevice, s1_copy));
+                CUDA_CHECK(cudaMemcpyAsync(d1_exp_base, h_exp_base, (size_t) n_expert * sizeof(int32_t),       cudaMemcpyHostToDevice, s1_copy));
+            }
+            std::vector<int32_t> tile_first1;
+            ggml_cuda_moe_f16_begin(f16_aligned, nullptr, 0, n_tok, rows, job_hb, tile_first1, s1_copy,
+                job_skip1.data(), h_tiles1, h_tiles1_bytes, /*do_act =*/ false);
+
+            // Wait for ids, inv & wr metadata D2H, then pull H2D on s1_copy
+            CUDA_CHECK(cudaEventSynchronize(ev0_meta_d2h));
+            CUDA_CHECK(cudaMemcpyAsync(d1_ids, h_ids, (size_t) rows * sizeof(int32_t), cudaMemcpyHostToDevice, s1_copy));
+            CUDA_CHECK(cudaMemcpyAsync(d1_wr,  h_wr,  (size_t) rows * sizeof(float),   cudaMemcpyHostToDevice, s1_copy));
+            if (use_drows) {
+                CUDA_CHECK(cudaMemcpyAsync(d1_inv, h_inv, (size_t) rows * sizeof(int32_t), cudaMemcpyHostToDevice, s1_copy));
+            }
+
+            // Pipelined chunked x H2D (and chunked unpack if Q8)
+            for (int c = 0; c < C; c++) {
+                const int64_t tok0 = (n_tok * c) / C;
+                const int64_t tok1 = (n_tok * (c + 1)) / C;
+                const int64_t ntc  = tok1 - tok0;
+                const size_t off   = (size_t) tok0 * rb;
+                const size_t bytes = (size_t) ntc * rb;
+                CUDA_CHECK(cudaEventSynchronize(ev0_x_d2h[c]));
+                if (bytes > 0) {
+                    if (use_q8) {
+                        CUDA_CHECK(cudaMemcpyAsync(d1_q8_buf + off, h_act + off, bytes, cudaMemcpyHostToDevice, s1_copy));
+                        CUDA_CHECK(cudaEventRecord(ev1_x_h2d[c], s1_copy));
+                        CUDA_CHECK(cudaStreamWaitEvent(s1_comp, ev1_x_h2d[c], 0));
+                        ggml_cuda_moe_f16_unpack_q8(d1_q8_buf + off, f16_aligned + (size_t) tok0 * F16_ROW_BYTES, ntc, 2560, s1_comp);
+                    } else {
+                        CUDA_CHECK(cudaMemcpyAsync(f16_aligned + off, h_act + off, bytes, cudaMemcpyHostToDevice, s1_copy));
+                    }
+                }
+            }
+            CUDA_CHECK(cudaEventRecord(ev1_in_ready, s1_copy));
+            CUDA_CHECK(cudaStreamWaitEvent(s1_comp, ev1_in_ready, 0));
+
+            const int64_t tw_x = timing ? ggml_time_us() : 0;
+
+            const int64_t h_cap = ggml_cuda_moe_f16_h_rows(n_tok, rows);
+            if (use_drows) {
+                ggml_cuda_moe_f16_compact_rows(d1_row_idx, d1_bounds, d1_exp_base, (int) n_expert, s1_comp);
+                float * dp[5] = { (float *) (((uintptr_t) d1_drows16 + 63) & ~(uintptr_t) 63), nullptr, nullptr, nullptr, nullptr };
+                int64_t dn[5] = { D1_PASS_ROWS, 0, 0, 0, 0 };
+                for (int k = 1; k < 5; k++) dp[k] = dp[0];
+                for (size_t p = 0; p + 1 < pass_e.size(); p++) {
+                    const int64_t pe0 = pass_e[p];
+                    const int64_t pe1 = pass_e[p + 1];
+                    for (int64_t e0 = pe0; e0 < pe1; ) {
+                        if (job_skip1[e0] || tile_first1[e0 + 1] == tile_first1[e0]) {
+                            e0++;
+                            continue;
+                        }
+                        int64_t e1 = e0 + 1;
+                        while (e1 < pe1 && job_hb[e1 + 1] - job_hb[e0] <= h_cap) {
+                            e1++;
+                        }
+                        if (tile_first1[e1] > tile_first1[e0]) {
+                            ggml_cuda_moe_f16_group(f16_aligned, n_tok, rows, n_expert, tile_first1, e0, e1,
+                                job_type_gu, job_type_d, d1_xe, job_row_gu, job_row_d, d1_ids, job_n_used,
+                                d1_y32, 2560, nullptr, s1_comp, dp, dn, d1_row_idx, job_hb[e0]);
+                        }
+                        e0 = e1;
+                    }
+                    ggml_cuda_moe_f16_combine_part(dp, dn, d1_wr, d1_inv, job_hb[pe0], job_hb[pe1], p == 0,
+                        n_tok, job_n_used, 2560, d1_y32, 2560, s1_comp, d1_row_idx);
+                }
+            } else {
+                for (int64_t e0 = 0; e0 < n_expert; ) {
+                    if (job_skip1[e0] || tile_first1[e0 + 1] == tile_first1[e0]) {
+                        e0++;
+                        continue;
+                    }
+                    int64_t e1 = e0 + 1;
+                    while (e1 < n_expert && job_hb[e1 + 1] - job_hb[e0] <= h_cap) {
+                        e1++;
+                    }
+                    if (tile_first1[e1] > tile_first1[e0]) {
+                        ggml_cuda_moe_f16_group(f16_aligned, n_tok, rows, n_expert, tile_first1, e0, e1,
+                            job_type_gu, job_type_d, d1_xe, job_row_gu, job_row_d, d1_ids, job_n_used,
+                            d1_y32, 2560, d1_wr, s1_comp, nullptr, nullptr, nullptr, job_hb[e0]);
+                    }
+                    e0 = e1;
+                }
+            }
+
+            // Cast/pack d1_y32 -> output buffer and pipeline D2H back into h_act
+            char * d1_out_buf = use_q8 ? d1_q8_buf : f16_aligned;
+            for (int c = 0; c < C; c++) {
+                const int64_t tok0 = (n_tok * c) / C;
+                const int64_t tok1 = (n_tok * (c + 1)) / C;
+                const int64_t ntc  = tok1 - tok0;
+                const size_t off   = (size_t) tok0 * rb;
+                const size_t bytes = (size_t) ntc * rb;
+                if (ntc > 0) {
+                    if (use_q8) {
+                        ggml_cuda_moe_f16_pack_q8(d1_y32 + tok0 * 2560, 2560, false, d1_out_buf + off, ntc, 2560, s1_comp);
+                    } else {
+                        ggml_cuda_moe_f16_f32_to_f16(d1_y32 + tok0 * 2560, 2560, d1_out_buf + off, ntc, 2560, s1_comp);
+                    }
+                }
+                CUDA_CHECK(cudaEventRecord(ev1_cast[c], s1_comp));
+                CUDA_CHECK(cudaStreamWaitEvent(s1_copy, ev1_cast[c], 0));
+                if (bytes > 0) {
+                    CUDA_CHECK(cudaMemcpyAsync(h_act + off, d1_out_buf + off, bytes, cudaMemcpyDeviceToHost, s1_copy));
+                }
+                CUDA_CHECK(cudaEventRecord(ev1_y_d2h[c], s1_copy));
+            }
+
+            int64_t tw_comp = 0;
+            for (int c = 0; c < C; c++) {
+                CUDA_CHECK(cudaEventSynchronize(ev1_y_d2h[c]));
+                if (c == 0 && timing) {
+                    tw_comp = ggml_time_us();
+                }
+                y_ready_chunk.store(c, std::memory_order_release);
+            }
+            if (timing) {
+                const int64_t tw_end = ggml_time_us();
+                acc_x_ms    += (tw_x - tw0) / 1000.0;
+                acc_comp_ms += (tw_comp - tw_x) / 1000.0;
+                acc_y_ms    += (tw_end - tw_comp) / 1000.0;
+            }
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                job_done = true;
+            }
+            cv_done.notify_one();
+        }
+    }
+};
+
+static moe_prefill_peer_state * moe_prefill_peer_get(int d0, int d1) {
+    static std::mutex init_mu;
+    static moe_prefill_peer_state * g_peer = nullptr;
+    std::lock_guard<std::mutex> lk(init_mu);
+    if (!g_peer) {
+        g_peer = new moe_prefill_peer_state();
+        g_peer->init(d0, d1);
+    }
+    return g_peer->ok && g_peer->dev0 == d0 && g_peer->dev1 == d1 ? g_peer : nullptr;
+}
+
 int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i) {
     if (i + 3 >= cgraph->n_nodes || g_session_stack.empty() || !g_session_stack.back().active) {
         return 0;
@@ -12311,6 +12826,29 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
     for (int k = 0; k < 3; k++) {
         xe[k].assign(n_expert, 0);
     }
+    // Dual-GPU expert-split prefill: offload up to frac of experts that are resident on peer GPU1
+    static const bool prefill_split_on =
+        (getenv("GGML_MOE_CACHE_EXPERT_SPLIT") && atoi(getenv("GGML_MOE_CACHE_EXPERT_SPLIT")) != 0) &&
+        (!getenv("GGML_MOE_PREFILL_SPLIT") || atoi(getenv("GGML_MOE_PREFILL_SPLIT")) != 0);
+    static const int64_t prefill_split_min_tok =
+        getenv("GGML_MOE_PREFILL_SPLIT_MIN_TOK") ? atoll(getenv("GGML_MOE_PREFILL_SPLIT_MIN_TOK")) : 2048;
+    static const double prefill_split_frac =
+        getenv("GGML_MOE_PREFILL_SPLIT_FRAC") ? atof(getenv("GGML_MOE_PREFILL_SPLIT_FRAC")) : 0.28;
+    const int64_t n_tok_blk = gate->src[2]->ne[1];
+    const int cc_dev = ggml_cuda_info().devices[ctx.device].cc;
+    moe_cache_device * peer_dev = nullptr;
+    if (prefill_split_on && session.devices.size() >= 2 && n_tok_blk >= prefill_split_min_tok &&
+            ggml_mul_mat_id_is_sum(down) && ggml_cuda_moe_f16_applies(cc_dev, w[0], w[2])) {
+        for (auto & d : session.devices) {
+            if (d.get() != device && !d->dead.load() && d->budget_ready) {
+                peer_dev = d.get();
+                break;
+            }
+        }
+    }
+    std::vector<uint8_t> owner(n_expert, 0); // 1 = offloaded to peer_dev
+    std::vector<uint64_t> xe1[3];
+    int n_e1 = 0;
     {
         std::lock_guard<std::mutex> lock(session.mu);
         const moe_cache_layer * layer = moe_cache_layer_of(*device, w[0]->data);
@@ -12333,6 +12871,42 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
                         session.prefill_pins.push_back({&pool, sl});   // released by prefill_unpin (after moe_ring_drain)
                         for (int k = 0; k < 3; k++) {
                             xe[k][e] = moe_cache_entry_addr(pool, sl) + pool.role_offset[role_of[k]];
+                        }
+                    }
+                }
+            }
+        }
+        // Check peer GPU1 resident experts (only those not already on GPU0, up to max_e1)
+        if (peer_dev && !session.stopping && !session.dormant && !peer_dev->dead.load() && peer_dev->budget_ready) {
+            const moe_cache_layer * layer1 = moe_cache_layer_of(*peer_dev, w[0]->data);
+            const int pool_index1 = moe_cache_pool_of(*peer_dev, w[0]->data);
+            if (layer1 && pool_index1 >= 0 && pool_index1 < (int) peer_dev->pools.size() && layer1->n_expert == n_expert) {
+                moe_cache_pool & pool1 = *peer_dev->pools[pool_index1];
+                int role_of1[3];
+                bool ok1 = pool1.slab != nullptr;
+                for (int k = 0; k < 3 && ok1; k++) {
+                    role_of1[k] = moe_cache_role_of_name(w[k]->name);
+                    ok1 = role_of1[k] >= 0 && layer1->tensor[role_of1[k]] == w[k]->data;
+                }
+                const auto d1 = ok1 ? pool1.direct.find(layer1->tensor[MOE_ROLE_GATE]) : pool1.direct.end();
+                if (d1 != pool1.direct.end()) {
+                    for (int k = 0; k < 3; k++) {
+                        xe1[k].assign(n_expert, 0);
+                    }
+                    const int max_e1 = std::max(0, (int) (n_expert * prefill_split_frac + 0.5));
+                    for (int64_t e = 0; e < n_expert && e < (int64_t) d1->second.size() && n_e1 < max_e1; e++) {
+                        if (xe[0][e] != 0) {
+                            continue;
+                        }
+                        const int sl = d1->second[e];
+                        if (sl >= 0 && pool1.slots[sl].state == moe_cache_slot_state::valid) {
+                            pool1.slots[sl].readers++;
+                            session.prefill_pins.push_back({&pool1, sl});
+                            owner[e] = 1;
+                            for (int k = 0; k < 3; k++) {
+                                xe1[k][e] = moe_cache_entry_addr(pool1, sl) + pool1.role_offset[role_of1[k]];
+                            }
+                            n_e1++;
                         }
                     }
                 }
@@ -12577,13 +13151,13 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
         return false;
     };
     for (int64_t e = 0; e < n_expert; ) {
-        if (xe[0][e]) {
+        if (xe[0][e] || owner[e]) {
             r.in_place++;
             e++;
             continue;
         }
         int64_t n = 1;   // never the layer's last expert, copied by its parts
-        while (runs_on && e + n < n_expert - 1 && (e + n) / G == e / G && !xe[0][e + n] && follows(e + n)) {
+        while (runs_on && e + n < n_expert - 1 && (e + n) / G == e / G && !xe[0][e + n] && !owner[e + n] && follows(e + n)) {
             n++;
         }
         if (n > 1 && r.ring.head + (size_t) (n - 1)*stride + eb > r.ring.cap) {
@@ -12730,8 +13304,144 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
     for (int64_t e = 0; e < n_expert; e++) {
         held[e] = !(xe[0][e] >= (uint64_t) (uintptr_t) r.base && xe[0][e] < (uint64_t) (uintptr_t) (r.base + r.bytes));
     }
+    ggml_cuda_moe_prefill_split_cb split_cb;
+    const ggml_cuda_moe_prefill_split_cb * split_cb_ptr = nullptr;
+    moe_prefill_peer_state * peer = (n_e1 > 0 && peer_dev) ? moe_prefill_peer_get(device->logical, peer_dev->logical) : nullptr;
+    if (peer) {
+        const int64_t rows_blk = gate->src[2]->ne[0] * gate->src[2]->ne[1];
+        if (peer->ensure_dev0_host(n_tok_blk, rows_blk, n_expert)) {
+            static const bool split_timing = getenv("GGML_MOE_PREFILL_SPLIT_TIMING") && atoi(getenv("GGML_MOE_PREFILL_SPLIT_TIMING")) != 0;
+            split_cb.skip_expert = owner.data();
+            split_cb.start_peer = [peer, &owner, &xe1, n_expert, n_e1](
+                    const void * x16_dev, const int32_t * ids_dst_dev, const int32_t * ids_src1_dev,
+                    const float * wr_dev, const std::vector<int32_t> & hb_in, int64_t n_tok, int n_used,
+                    ggml_type type_gu, ggml_type type_d, size_t row_gu, size_t row_d,
+                    cudaStream_t stream0) {
+                const int64_t rows = n_tok * n_used;
+                const size_t rb = peer->row_bytes();
+                if (split_timing) {
+                    peer->t_start_us = ggml_time_us();
+                    CUDA_CHECK(cudaEventRecord(peer->ev0_t_start, stream0));
+                }
+                if (peer->use_q8) {
+                    ggml_cuda_moe_f16_pack_q8(x16_dev, 2560, true, peer->d0_q8_x, n_tok, 2560, stream0);
+                }
+                CUDA_CHECK(cudaEventRecord(peer->ev0_x16_ready, stream0));
+                CUDA_CHECK(cudaStreamWaitEvent(peer->s0_d2h, peer->ev0_x16_ready, 0));
+                if (peer->have_prev_y_ev) {
+                    CUDA_CHECK(cudaStreamWaitEvent(peer->s0_d2h, peer->ev0_y_h2d_done, 0));
+                }
+                CUDA_CHECK(cudaMemcpyAsync(peer->h_ids, ids_dst_dev,  (size_t) rows * sizeof(int32_t), cudaMemcpyDeviceToHost, peer->s0_d2h));
+                CUDA_CHECK(cudaMemcpyAsync(peer->h_inv, ids_src1_dev, (size_t) rows * sizeof(int32_t), cudaMemcpyDeviceToHost, peer->s0_d2h));
+                CUDA_CHECK(cudaMemcpyAsync(peer->h_wr,  wr_dev,       (size_t) rows * sizeof(float),   cudaMemcpyDeviceToHost, peer->s0_d2h));
+                CUDA_CHECK(cudaEventRecord(peer->ev0_meta_d2h, peer->s0_d2h));
+                const char * src_x = peer->use_q8 ? peer->d0_q8_x : (const char *) x16_dev;
+                for (int c = 0; c < moe_prefill_peer_state::C; c++) {
+                    const int64_t tok0 = (n_tok * c) / moe_prefill_peer_state::C;
+                    const int64_t tok1 = (n_tok * (c + 1)) / moe_prefill_peer_state::C;
+                    const size_t off   = (size_t) tok0 * rb;
+                    const size_t bytes = (size_t) (tok1 - tok0) * rb;
+                    if (bytes > 0) {
+                        CUDA_CHECK(cudaMemcpyAsync(peer->h_act + off, src_x + off, bytes, cudaMemcpyDeviceToHost, peer->s0_d2h));
+                    }
+                    CUDA_CHECK(cudaEventRecord(peer->ev0_x_d2h[c], peer->s0_d2h));
+                }
+                for (int k = 0; k < 3; k++) {
+                    memcpy(peer->h_xe1 + k * n_expert, xe1[k].data(), (size_t) n_expert * sizeof(uint64_t));
+                }
+                {
+                    std::lock_guard<std::mutex> lk(peer->mu);
+                    peer->job_hb = hb_in;
+                    peer->job_skip1.resize(n_expert);
+                    for (int64_t e = 0; e < n_expert; e++) {
+                        peer->job_skip1[e] = owner[e] ? 0 : 1;
+                    }
+                    peer->job_n_tok    = n_tok;
+                    peer->job_rows     = rows;
+                    peer->job_n_expert = n_expert;
+                    peer->job_n_used   = n_used;
+                    peer->job_n_e1     = n_e1;
+                    peer->job_type_gu  = type_gu;
+                    peer->job_type_d   = type_d;
+                    peer->job_row_gu   = row_gu;
+                    peer->job_row_d    = row_d;
+                    peer->y_ready_chunk.store(-1, std::memory_order_relaxed);
+                    peer->job_done  = false;
+                    peer->job_ready = true;
+                }
+                peer->cv_work.notify_one();
+            };
+            split_cb.merge_peer = [peer, n_e1](void * scratch_f16_dev, float * down_dev, int64_t down_stride,
+                    int64_t n_tok, cudaStream_t stream0) {
+                const int64_t tw0 = split_timing ? ggml_time_us() : 0;
+                const size_t rb = peer->row_bytes();
+                const bool async_h2d = (peer->d0_y_buf != nullptr);
+                char * dst_y = async_h2d ? peer->d0_y_buf : (char *) scratch_f16_dev;
+                if (split_timing) {
+                    CUDA_CHECK(cudaEventRecord(peer->ev0_t_moe_end, stream0));
+                }
+                // Pull y chunks on dedicated s0_h2d IN PARALLEL with GPU0's MoE compute + combine_part!
+                for (int c = 0; c < moe_prefill_peer_state::C; c++) {
+                    while (peer->y_ready_chunk.load(std::memory_order_acquire) < c) {
+                        std::this_thread::yield();
+                    }
+                    const int64_t tok0 = (n_tok * c) / moe_prefill_peer_state::C;
+                    const int64_t tok1 = (n_tok * (c + 1)) / moe_prefill_peer_state::C;
+                    const int64_t ntc  = tok1 - tok0;
+                    const size_t off   = (size_t) tok0 * rb;
+                    const size_t bytes = (size_t) ntc * rb;
+                    if (bytes > 0) {
+                        if (async_h2d) {
+                            CUDA_CHECK(cudaMemcpyAsync(dst_y + off, peer->h_act + off, bytes, cudaMemcpyHostToDevice, peer->s0_h2d));
+                            CUDA_CHECK(cudaEventRecord(peer->ev0_y_h2d[c], peer->s0_h2d));
+                            CUDA_CHECK(cudaStreamWaitEvent(stream0, peer->ev0_y_h2d[c], 0));
+                        } else {
+                            CUDA_CHECK(cudaMemcpyAsync(dst_y + off, peer->h_act + off, bytes, cudaMemcpyHostToDevice, stream0));
+                        }
+                        if (peer->use_q8) {
+                            ggml_cuda_moe_f16_add_q8_to_f32(dst_y + off, down_dev + tok0 * down_stride, down_stride, ntc, 2560, stream0);
+                        } else {
+                            ggml_cuda_moe_f16_add_to_f32(dst_y + off, down_dev + tok0 * down_stride, down_stride, ntc, 2560, stream0);
+                        }
+                    }
+                }
+                CUDA_CHECK(cudaEventRecord(peer->ev0_y_h2d_done, async_h2d ? peer->s0_h2d : stream0));
+                peer->have_prev_y_ev = true;
+                if (split_timing) {
+                    CUDA_CHECK(cudaEventRecord(peer->ev0_t_merge_end, stream0));
+                }
+                {
+                    std::unique_lock<std::mutex> lk(peer->mu);
+                    peer->cv_done.wait(lk, [peer]() { return peer->job_done; });
+                }
+                if (split_timing) {
+                    const int64_t tw1 = ggml_time_us();
+                    CUDA_CHECK(cudaEventSynchronize(peer->ev0_t_merge_end));
+                    float g0_moe = 0.0f, g0_all = 0.0f;
+                    CUDA_CHECK(cudaEventElapsedTime(&g0_moe, peer->ev0_t_start, peer->ev0_t_moe_end));
+                    CUDA_CHECK(cudaEventElapsedTime(&g0_all, peer->ev0_t_start, peer->ev0_t_merge_end));
+                    peer->acc_gpu0_moe_ms += g0_moe;
+                    peer->acc_gpu0_all_ms += g0_all;
+                    peer->acc_merge_wait_ms += (tw1 - tw0) / 1000.0;
+                    peer->acc_total_ms += (tw1 - peer->t_start_us) / 1000.0;
+                    peer->acc_e1 += n_e1;
+                    peer->t_blocks++;
+                    if (peer->t_blocks % 48 == 0) {
+                        GGML_LOG_WARN("[moe-prefill-split] 48 blk (n_tok=%lld, e1=%.1f, %s): gpu0_moe=%.1f ms, gpu0_all=%.1f ms, peer_x=%.1f ms, peer_comp=%.1f ms, peer_y=%.1f ms, merge_wait=%.1f ms\n",
+                            (long long) n_tok, (double) peer->acc_e1 / 48.0, peer->use_q8 ? "Q8" : "FP16",
+                            peer->acc_gpu0_moe_ms, peer->acc_gpu0_all_ms,
+                            peer->acc_x_ms, peer->acc_comp_ms, peer->acc_y_ms, peer->acc_merge_wait_ms);
+                        peer->acc_gpu0_moe_ms = peer->acc_gpu0_all_ms = 0;
+                        peer->acc_total_ms = peer->acc_x_ms = peer->acc_comp_ms = peer->acc_y_ms = peer->acc_merge_wait_ms = 0;
+                        peer->acc_e1 = 0;
+                    }
+                }
+            };
+            split_cb_ptr = &split_cb;
+        }
+    }
     const int covered = ggml_cuda_moe_block_grouped_xe(ctx, cgraph, i, G, xe, &before, &after, &synced, dump_path ? &hb : nullptr,
-        &gstream);
+        &gstream, split_cb_ptr);
     // port fix: with GGML_MOE_CACHE_LAYER_DEVICE the scheduler still hosts a prompt's MoE blocks
     // although every expert is already resident (nothing lies inside the ring arena), so the
     // grouped path covers 0 of them. The upstream caller (ggml-cuda.cu:8560) already handles

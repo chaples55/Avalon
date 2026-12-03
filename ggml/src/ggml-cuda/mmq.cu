@@ -244,9 +244,11 @@ int64_t ggml_cuda_moe_f16_h_rows(int64_t n_tok, int64_t rows);
 void ggml_cuda_elided_rescue(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i);   // ggml-cuda.cu
 bool ggml_cuda_elided_rescued(ggml_backend_cuda_context * cuda_ctx, const ggml_tensor * node);
 int ggml_cuda_moe_f16_down_passes();
-void ggml_cuda_moe_f16_pass_rows(int32_t * idx, int64_t rows, const int32_t * starts, int n_starts, cudaStream_t stream);
+void ggml_cuda_moe_f16_pass_rows(int32_t * idx, int64_t rows, const int32_t * starts, int n_starts, cudaStream_t stream,
+        const int32_t * bounds_dev = nullptr, const uint8_t * skip_expert_dev = nullptr, int n_expert = 0);
 void ggml_cuda_moe_f16_combine_part(float * const * pieces, const int64_t * piece_rows, const float * w, const int32_t * inv, int64_t lo,
-        int64_t hi, bool first, int64_t n_tok, int n_used, int64_t n, float * out, int64_t out_stride, cudaStream_t stream);
+        int64_t hi, bool first, int64_t n_tok, int n_used, int64_t n, float * out, int64_t out_stride, cudaStream_t stream,
+        const int32_t * row_idx = nullptr);
 void ggml_cuda_moe_f16_combine(float * const * pieces, const int64_t * piece_rows, const float * w, int64_t n_tok, int n_used, int64_t n,
         float * out, int64_t out_stride, cudaStream_t stream);
 
@@ -920,6 +922,7 @@ struct moe_grouped_hooks {
     std::function<void()> * synced = nullptr;      // once the stream is synchronized (the rows read back)
     std::vector<int32_t> * bounds = nullptr;       // the rows' bounds by expert, read back (n_expert + 1)
     cudaStream_t * group_stream = nullptr;         // set to the group's stream before before() and after()
+    const ggml_cuda_moe_prefill_split_cb * split_cb = nullptr; // dual-GPU expert-split prefill
 };
 
 int ggml_cuda_moe_grouped_streams() {
@@ -933,7 +936,8 @@ static int moe_block_grouped_impl(ggml_backend_cuda_context & ctx, const ggml_cg
 
 // moe-f16.cu: the block's products in FP16 on the RDNA3 matrix cores (GGML_CUDA_MOE_F16=1)
 void ggml_cuda_moe_f16_begin(char * buf, const float * x, int64_t x_stride, int64_t n_tok, int64_t rows,
-        const std::vector<int32_t> & bounds, std::vector<int32_t> & tile_first, cudaStream_t stream);
+        const std::vector<int32_t> & bounds, std::vector<int32_t> & tile_first, cudaStream_t stream,
+        const uint8_t * skip_expert = nullptr, void * tiles_pin = nullptr, size_t tiles_pin_bytes = 0, bool do_act = true);
 void ggml_cuda_moe_f16_group(char * buf, int64_t n_tok, int64_t rows, int64_t n_expert, const std::vector<int32_t> & tile_first,
         int64_t e0, int64_t e1, ggml_type type_gu, ggml_type type_d, const uint64_t * xe, size_t row_gu, size_t row_d,
         const int32_t * ids, int n_used, float * down, int64_t down_stride, const float * sum_w, cudaStream_t stream, float * const * down_pieces = nullptr, const int64_t * down_piece_rows = nullptr,
@@ -945,10 +949,12 @@ int ggml_cuda_moe_block_grouped(ggml_backend_cuda_context & ctx, const ggml_cgra
 
 int ggml_cuda_moe_block_grouped_xe(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i, int G,
         const std::vector<uint64_t> * xe, std::function<void(int64_t)> * before, std::function<void(int64_t)> * after,
-        std::function<void()> * synced, std::vector<int32_t> * bounds, cudaStream_t * group_stream) {
+        std::function<void()> * synced, std::vector<int32_t> * bounds, cudaStream_t * group_stream,
+        const ggml_cuda_moe_prefill_split_cb * split_cb) {
     const ggml_tensor * gate = cgraph->nodes[i], * up = cgraph->nodes[i + 1], * down = cgraph->nodes[i + 3];
     moe_grouped_hooks h;
     h.G = G; h.before = before; h.after = after; h.synced = synced; h.bounds = bounds; h.group_stream = group_stream;
+    h.split_cb = split_cb;
     return moe_block_grouped_impl(ctx, cgraph, i, gate->src[0], up->src[0], down->src[0], xe, &h);
 }
 
@@ -1372,6 +1378,12 @@ static int moe_block_grouped_impl(ggml_backend_cuda_context & ctx, const ggml_cg
             }
         }
     }
+    const ggml_cuda_moe_prefill_split_cb * split_cb = hooks ? hooks->split_cb : nullptr;
+    const bool use_split = f16 && dsum && split_cb && split_cb->skip_expert != nullptr;
+    if (use_split && drows_cap && !drows_idx) {
+        // single-pass combine16 does not support masked rows; fall back to atomic sum_w on GPU0
+        drows_cap = false;
+    }
     if (drows_cap) {
         // every row is written apart, then the combine writes every token's row
     } else if (dsum && (two || f16)) {
@@ -1389,12 +1401,23 @@ static int moe_block_grouped_impl(ggml_backend_cuda_context & ctx, const ggml_cg
         k_mmq_tile_prefix_groups<<<(unsigned) (n_expert / G), 32, 0, stream>>>(bounds.get(), G, J_gu, J_d, prefix.get());
     }
     std::vector<int32_t> f16_tile_first;
+    ggml_cuda_pool_alloc<uint8_t> skip_dev(ctx.pool());
     if (f16) {
-        ggml_cuda_moe_f16_begin(f16_buf, (const float *) x->data, x->nb[2] / sizeof(float), n_tok, rows, hb, f16_tile_first, stream);
+        ggml_cuda_moe_f16_begin(f16_buf, (const float *) x->data, x->nb[2] / sizeof(float), n_tok, rows, hb, f16_tile_first, stream,
+            use_split ? split_cb->skip_expert : nullptr);
+        if (use_split && split_cb->start_peer) {
+            split_cb->start_peer(f16_buf, ids_dst.get(), ids_src1.get(), (const float *) wr->data, hb, n_tok, (int) n_used,
+                wg->type, wd->type, wg->nb[1], wd->nb[1], stream);
+        }
     }
     size_t pass_cur = 0;
     if (drows_cap && drows_idx) {
-        ggml_cuda_moe_f16_pass_rows(drows_idx, rows, pass_row.data(), (int) pass_row.size(), stream);
+        if (use_split) {
+            skip_dev.alloc(n_expert);
+            CUDA_CHECK(cudaMemcpyAsync(skip_dev.get(), split_cb->skip_expert, n_expert, cudaMemcpyHostToDevice, stream));
+        }
+        ggml_cuda_moe_f16_pass_rows(drows_idx, rows, pass_row.data(), (int) pass_row.size(), stream,
+            use_split ? bounds.get() : nullptr, use_split ? skip_dev.get() : nullptr, use_split ? (int) n_expert : 0);
     }
     static cudaEvent_t ev_fork[GGML_CUDA_MAX_DEVICES] = {}, ev_join[GGML_CUDA_MAX_DEVICES] = {};
     cudaStream_t gs[2] = { stream, stream };
@@ -1460,7 +1483,8 @@ static int moe_block_grouped_impl(ggml_backend_cuda_context & ctx, const ggml_cg
         if (drows_cap && drows_idx && pass_cur + 1 < pass_g.size() && g0 == pass_g[pass_cur + 1]) {
             // the pass ends here: its rows into the output, their memory to the next pass
             ggml_cuda_moe_f16_combine_part(drows, drows_n, (const float *) wr->data, ids_src1.get(), pass_row[pass_cur], pass_row[pass_cur + 1],
-                pass_cur == 0, n_tok, (int) n_used, down->ne[0], (float *) down->data, (int64_t) (down->nb[2] / sizeof(float)), stream);
+                pass_cur == 0, n_tok, (int) n_used, down->ne[0], (float *) down->data, (int64_t) (down->nb[2] / sizeof(float)), stream,
+                use_split ? drows_idx : nullptr);
             pass_cur++;
         }
         if (hooks && hooks->group_stream) {
@@ -1519,10 +1543,14 @@ static int moe_block_grouped_impl(ggml_backend_cuda_context & ctx, const ggml_cg
     }
     if (drows_cap && drows_idx) {
         ggml_cuda_moe_f16_combine_part(drows, drows_n, (const float *) wr->data, ids_src1.get(), pass_row[pass_cur], rows, pass_cur == 0,
-            n_tok, (int) n_used, down->ne[0], (float *) down->data, (int64_t) (down->nb[2] / sizeof(float)), stream);
+            n_tok, (int) n_used, down->ne[0], (float *) down->data, (int64_t) (down->nb[2] / sizeof(float)), stream,
+            use_split ? drows_idx : nullptr);
     } else if (drows_cap) {
         ggml_cuda_moe_f16_combine(drows, drows_n, (const float *) wr->data, n_tok, (int) n_used, down->ne[0], (float *) down->data,
             (int64_t) (down->nb[2] / sizeof(float)), stream);
+    }
+    if (use_split && split_cb->merge_peer) {
+        split_cb->merge_peer(f16_buf, (float *) down->data, (int64_t) (down->nb[2] / sizeof(float)), n_tok, stream);
     }
     // DIAGNOSTIC GGML_CUDA_MOE_DOWN_DUMP=dir (synchronizes): the block's output written to dir/<name>.bin, the first time
     // a name is seen with 4096 tokens or more
