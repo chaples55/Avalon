@@ -178,11 +178,17 @@ llama_context::llama_context(
     // stage of a pipeline (the second GPU's layers, the head, the outputs) and makes the first (the first GPU's layers,
     // the embeddings) once its own memory exists. Each stage has its device, its memory, its scheduler and its graphs;
     // prefill +27 to +45 % over the layer split at 19k to 120k, generation equal (2 x A4000)
+    // tensor-parallel decode (plan T1): off by default; mutually exclusive with pipeline stages
+    static const bool tp_on = getenv("LLAMA_TP") && atoi(getenv("LLAMA_TP")) != 0;
+
     const llama_context_params params_orig = params;
     int32_t stage_b = 0;
     {
         static const bool stages_on = !getenv("LLAMA_STAGES") || atoi(getenv("LLAMA_STAGES")) != 0;
-        if (stages_on && params.stage_device < 0 && params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
+        if (tp_on && params.stage_device < 0 && model.devices.size() == 2 && model.arch == LLM_ARCH_QWEN4EXP) {
+            LLAMA_LOG_WARN("%s: dual-GPU layout: mode=tensor-parallel(rank2), all layers on both GPUs\n", __func__);
+        }
+        if (stages_on && !tp_on && params.stage_device < 0 && params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
                 model.devices.size() == 2 && model.arch == LLM_ARCH_QWEN4EXP) {
             for (uint32_t il = 0; il < model.hparams.n_layer(); ++il) {
                 if (model.dev_layer(il) == model.devices[1].dev) {
@@ -582,6 +588,26 @@ llama_context::llama_context(
                     throw std::runtime_error("failed to create the pipeline stage events");
                 }
             }
+        }
+        // tensor-parallel decode (plan T1): rank 1 is a child context over all layers on the second
+        // device, run in lockstep by decode(). Until slicing (T2) and exchange (T3) exist the two ranks
+        // compute redundantly - the gate for this step is that it runs without crash or deadlock.
+        if (tp_on && stage_b == 0 && params.stage_device < 0 &&
+                params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && model.devices.size() == 2) {
+            llama_context_params pr = params_orig;
+            pr.n_batch      = params.n_batch;
+            pr.n_ubatch     = params.n_ubatch;
+            pr.stage_il0    = 0;
+            pr.stage_il1    = -1;
+            pr.stage_device = 1;
+            pr.samplers     = nullptr;
+            pr.n_samplers   = 0;
+            pr.embeddings   = false;
+            pr.ctx_other    = nullptr;
+            LLAMA_LOG_INFO("%s: tensor-parallel: rank 1 context over all %u layers on %s (LLAMA_TP)\n",
+                    __func__, model.hparams.n_layer(), ggml_backend_dev_name(model.devices[1].dev));
+            tp_rank1.reset(new llama_context(model, pr));
+            memory.reset(new llama_memory_stage_pair(std::move(memory), tp_rank1->memory.get()));
         }
     }
 
@@ -1293,6 +1319,9 @@ void llama_context::synchronize() {
     }
 
     ggml_backend_sched_synchronize(sched.get());
+    if (tp_rank1) {
+        tp_rank1->synchronize();
+    }
 
     // FIXME: if multiple single tokens are evaluated without a synchronization,
     // the stats will be added to the prompt evaluation stats
@@ -3100,6 +3129,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             }
         } else {
             res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+            if (res && tp_rank1) {
+                // TP lockstep (plan T1): rank 1 computes the same ubatch on the second card
+                ggml_status status1;
+                if (!tp_rank1->process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status1)) {
+                    LLAMA_LOG_ERROR("%s: tensor-parallel rank 1 failed\n", __func__);
+                    return -4;
+                }
+            }
         }
 
         // the stage buffers may move before the next graph is built (stage_buffers, a reservation): no stale view
