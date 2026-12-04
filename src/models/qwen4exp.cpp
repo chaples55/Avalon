@@ -648,7 +648,7 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
     }
 
     ggml_tensor * inp_pos     = build_inp_pos();
-    const bool tp_rank1_vsplit = llama_tp_get_rank() == 1 &&
+    const bool tp_rank1_vsplit = llama_tp_get_rank() == 1 && n_outputs > 0 &&
         model.output != nullptr && model.output->ne[1] * 2 == (int64_t) model.vocab.n_tokens();
     const bool need_out_ids = stage_last &&
         !(llama_tp_get_rank() == 1 && !tp_rank1_vsplit && cparams.embeddings_nextn && !cparams.embeddings_nextn_masked);
@@ -793,7 +793,7 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
     // TP rank 1: rank 0 owns the head, logits, samplers, and MTP draft,
     // except when vocab-split is active (rank 1 computes the upper half of logits).
     if (llama_tp_get_rank() == 1) {
-        if (!tp_rank1_vsplit || n_outputs <= 0) {
+        if (!tp_rank1_vsplit) {
             ggml_build_forward_expand(gf, res_hc);
             return;
         }
