@@ -4219,8 +4219,12 @@ static bool ggml_cuda_graph_check_compability(ggml_backend_cuda_context & ctx, g
         }
 
         if (node->op == GGML_OP_TP_ADD_PEER) {
-            // the exchange waits on the host, which a captured graph cannot do
-            return false;
+            // Capture small decode/verification graphs (<= 32 rows) using the fused GPU-spin kernel;
+            // eager warmup pass 1 pre-loads all Tensile code objects safely via host wait.
+            static const bool tp_graphs = !getenv("GGML_TP_GRAPHS") || atoi(getenv("GGML_TP_GRAPHS")) != 0;
+            if (!tp_graphs || ggml_nrows(node->src[0]) > 32) {
+                return false;
+            }
         }
 
         // [TAG_MUL_MAT_ID_CUDA_GRAPHS]

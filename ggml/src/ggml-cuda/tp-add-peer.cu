@@ -7,19 +7,24 @@
 #include <time.h>
 #include <mutex>
 
-// The exchange memory is owned here, not by a graph tensor: a host-buffer source of a CUDA op is copied to the device
-// by the scheduler, which gave each rank a private copy and no exchange at all. Layout (one allocation, pinned,
-// mapped and coherent, so a kernel spinning on one card sees the other card's stores without a stream sync):
-//   hdr  : tp_hdr (error report)
-//   seq  : uint32 [2 ranks][n_max rows]
-//   pay  : float  [2 ranks][2 parities][n_max rows][n_embd]
+// Exchange memory owned by the CUDA/HIP backend (pinned, mapped, coherent host memory):
+//   hdr   : tp_hdr (error report + optional GPU-side spin timing counters)
+//   seq   : uint32 [2 ranks][n_max rows]
+//   pay   : float  [2 ranks][2 parities][n_max rows][n_embd] (aligned to 64B)
 struct tp_hdr {
     uint32_t err;          // 0 = fine; 1 = a wait ran out of time
     int32_t  rank;
     int32_t  row;
     uint32_t mine;
     uint32_t peer;
-    uint32_t pad[11];
+    uint32_t pad0[3];
+    // GPU-side spin kernel tp_gpu_clock() stats per rank (100 MHz on HIP gfx1100 => 100 ticks/us)
+    unsigned long long spin_write_ticks[2];
+    unsigned long long spin_wait_ticks[2];
+    unsigned long long spin_add_ticks[2];
+    unsigned long long spin_total_ticks[2];
+    unsigned long long spin_count[2];
+    uint64_t pad1[4];
 };
 
 static std::mutex  g_tp_mu;
@@ -28,16 +33,23 @@ static size_t      g_tp_bytes  = 0;
 static int64_t     g_tp_n_embd = 0;
 static int64_t     g_tp_n_max  = 0;
 
+static inline size_t tp_hdr_aligned() {
+    return (sizeof(tp_hdr) + 63) & ~(size_t) 63;
+}
+static inline size_t tp_seq_aligned(int64_t n_max) {
+    return ((size_t) (2 * n_max) * sizeof(uint32_t) + 63) & ~(size_t) 63;
+}
+
 static tp_hdr   * tp_hdr_ptr() { return (tp_hdr *) g_tp_mem; }
-static uint32_t * tp_seq_ptr() { return (uint32_t *) ((char *) g_tp_mem + sizeof(tp_hdr)); }
-static float    * tp_pay_ptr() { return (float *) ((char *) g_tp_mem + sizeof(tp_hdr) + 2 * g_tp_n_max * sizeof(uint32_t)); }
+static uint32_t * tp_seq_ptr() { return (uint32_t *) ((char *) g_tp_mem + tp_hdr_aligned()); }
+static float    * tp_pay_ptr() { return (float *) ((char *) g_tp_mem + tp_hdr_aligned() + tp_seq_aligned(g_tp_n_max)); }
 
 bool ggml_backend_cuda_tp_init(int64_t n_embd, int64_t n_max) {
     std::lock_guard<std::mutex> lk(g_tp_mu);
     if (g_tp_mem) {
         return g_tp_n_embd == n_embd && g_tp_n_max == n_max;
     }
-    const size_t bytes = sizeof(tp_hdr) + 2 * n_max * sizeof(uint32_t) + 4 * n_max * n_embd * sizeof(float);
+    const size_t bytes = tp_hdr_aligned() + tp_seq_aligned(n_max) + (size_t) (4 * n_max * n_embd) * sizeof(float);
     void * mem = nullptr;
 #if defined(GGML_USE_HIP)
     const hipError_t err = hipHostMalloc(&mem, bytes, hipHostMallocMapped | hipHostMallocCoherent | hipHostMallocPortable);
@@ -65,7 +77,50 @@ bool ggml_backend_cuda_tp_init(int64_t n_embd, int64_t n_max) {
 void ggml_backend_cuda_tp_reset(void) {
     std::lock_guard<std::mutex> lk(g_tp_mu);
     if (g_tp_mem) {
-        memset(g_tp_mem, 0, sizeof(tp_hdr) + 2 * g_tp_n_max * sizeof(uint32_t));
+        memset(g_tp_mem, 0, tp_hdr_aligned() + tp_seq_aligned(g_tp_n_max));
+    }
+}
+
+static bool tp_time_enabled() {
+    static const bool on = getenv("GGML_TP_TIME") && atoi(getenv("GGML_TP_TIME")) != 0;
+    return on;
+}
+
+static void tp_maybe_report_spin_stats() {
+    if (!tp_time_enabled() || !g_tp_mem) {
+        return;
+    }
+    static std::mutex rep_mu;
+    static unsigned long long last_cnt[2] = {0, 0};
+    static unsigned long long last_w[2]   = {0, 0};
+    static unsigned long long last_s[2]   = {0, 0};
+    static unsigned long long last_a[2]   = {0, 0};
+    static unsigned long long last_t[2]   = {0, 0};
+    static const unsigned long long stride = getenv("GGML_TP_TIME_N") ? (unsigned long long) std::max(1, atoi(getenv("GGML_TP_TIME_N"))) : 96ull;
+    std::lock_guard<std::mutex> lk(rep_mu);
+    volatile tp_hdr * h = tp_hdr_ptr();
+    for (int r = 0; r < 2; ++r) {
+        const unsigned long long c = h->spin_count[r];
+        if (c - last_cnt[r] >= stride) {
+            const unsigned long long dc = c - last_cnt[r];
+            const unsigned long long dw = h->spin_write_ticks[r] - last_w[r];
+            const unsigned long long ds = h->spin_wait_ticks[r]  - last_s[r];
+            const unsigned long long da = h->spin_add_ticks[r]   - last_a[r];
+            const unsigned long long dt = h->spin_total_ticks[r] - last_t[r];
+            last_cnt[r] = c;
+            last_w[r]   = h->spin_write_ticks[r];
+            last_s[r]   = h->spin_wait_ticks[r];
+            last_a[r]   = h->spin_add_ticks[r];
+            last_t[r]   = h->spin_total_ticks[r];
+#if defined(GGML_USE_HIP)
+            const double ticks_per_us = 100.0; // gfx1100 s_memrealtime clock is 100 MHz
+#else
+            const double ticks_per_us = 1000.0;
+#endif
+            const double inv = 1.0 / ((double) dc * ticks_per_us);
+            fprintf(stderr, "tp spin: rank %d  n=%llu  write %.2f us, spin %.2f us, add %.2f us, total %.2f us\n",
+                    r, dc, dw * inv, ds * inv, da * inv, dt * inv);
+        }
     }
 }
 
@@ -73,6 +128,7 @@ bool ggml_backend_cuda_tp_check(char * msg, size_t n) {
     if (!g_tp_mem) {
         return true;
     }
+    tp_maybe_report_spin_stats();
     const volatile tp_hdr * h = tp_hdr_ptr();
     if (h->err == 0) {
         return true;
@@ -89,14 +145,6 @@ uint32_t ggml_backend_cuda_tp_seq(int rank, int row) {
     return ((volatile uint32_t *) tp_seq_ptr())[rank * g_tp_n_max + row];
 }
 
-// The wait used to spin inside the kernel. That holds the GPU, and ROCm loads the next Tensile
-// code object by blitting onto that same GPU, so the blit never finishes and the other rank
-// blocks on the loader lock. Publish, wait on the host, then add.
-//
-// Parity: kernel k writes parity k % 2. The peer reuses that parity only at k + 2, which it
-// starts after it has observed our k + 1, and we publish k + 1 only in the next exchange,
-// which is queued behind the add on this stream.
-
 static uint64_t tp_now_ms() {
     timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -105,15 +153,21 @@ static uint64_t tp_now_ms() {
 
 static uint64_t tp_timeout_ms() {
     const char * env = getenv("GGML_TP_TIMEOUT_MS");
-    // a hang detector, not a pacing limit: during a prompt the peer may legitimately be busy
-    // for seconds (rank 0 computes the routed experts the cache lacks on the CPU)
     return env ? (uint64_t) atoll(env) : 120000ull;
 }
 
+#if defined(GGML_USE_HIP)
+typedef float    tp_f32x4 __attribute__((ext_vector_type(4)));
+typedef uint32_t tp_u32x4 __attribute__((ext_vector_type(4)));
+#endif
+
+// ---- Eager (host-wait) kernels: used on first uncaptured warmup pass (avoids rocBLAS lazy loader deadlock)
+// and on large prefill chunks (> capture limit). Vectorized 16B nontemporal transfers.
+template <bool use_fp16>
 static __global__ void tp_publish_kernel(
         const float * __restrict__ self,
-        volatile uint32_t * seq,
-        volatile float    * pay,
+        uint32_t    * seq,
+        void        * pay_raw,
         const int n_embd,
         const int n_max,
         const int row0,
@@ -124,29 +178,65 @@ static __global__ void tp_publish_kernel(
 
     __shared__ uint32_t s_mine;
     if (tid == 0) {
-        s_mine = seq[self_idx * n_max + r] + 1;
+        s_mine = ((volatile uint32_t *) seq)[self_idx * n_max + r] + 1;
     }
     __syncthreads();
     const uint32_t mine   = s_mine;
     const int      parity = (int) (mine & 1);
 
-    volatile float * my_pay = pay + ((size_t) (self_idx * 2 + parity) * n_max + r) * n_embd;
-    for (int j = tid; j < n_embd; j += blockDim.x) {
-        my_pay[j] = self[(size_t) row * n_embd + j];
+    const float * src_row = self + (size_t) row * n_embd;
+    if constexpr (use_fp16) {
+        half * my_pay = (half *) pay_raw + ((size_t) (self_idx * 2 + parity) * n_max + r) * n_embd;
+        const int n8 = n_embd / 8;
+        for (int j = tid; j < n8; j += blockDim.x) {
+            const float4 a = ((const float4 *) src_row)[j * 2 + 0];
+            const float4 b = ((const float4 *) src_row)[j * 2 + 1];
+            half2 h0 = __floats2half2_rn(a.x, a.y);
+            half2 h1 = __floats2half2_rn(a.z, a.w);
+            half2 h2 = __floats2half2_rn(b.x, b.y);
+            half2 h3 = __floats2half2_rn(b.z, b.w);
+            uint4 pack;
+            pack.x = *(uint32_t *) &h0;
+            pack.y = *(uint32_t *) &h1;
+            pack.z = *(uint32_t *) &h2;
+            pack.w = *(uint32_t *) &h3;
+#if defined(GGML_USE_HIP)
+            tp_u32x4 v = {pack.x, pack.y, pack.z, pack.w};
+            __builtin_nontemporal_store(v, ((tp_u32x4 *) my_pay) + j);
+#else
+            ((uint4 *) my_pay)[j] = pack;
+#endif
+        }
+    } else {
+        float * my_pay = (float *) pay_raw + ((size_t) (self_idx * 2 + parity) * n_max + r) * n_embd;
+        const int n4 = n_embd / 4;
+        for (int j = tid; j < n4; j += blockDim.x) {
+#if defined(GGML_USE_HIP)
+            const tp_f32x4 v = ((const tp_f32x4 *) src_row)[j];
+            __builtin_nontemporal_store(v, ((tp_f32x4 *) my_pay) + j);
+#else
+            ((float4 *) my_pay)[j] = ((const float4 *) src_row)[j];
+#endif
+        }
     }
-    __threadfence_system();
     __syncthreads();
     if (tid == 0) {
-        seq[self_idx * n_max + r] = mine;
         __threadfence_system();
+#if defined(GGML_USE_HIP)
+        __hip_atomic_store(&seq[self_idx * n_max + r], mine, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
+        ((volatile uint32_t *) seq)[self_idx * n_max + r] = mine;
+        __threadfence_system();
+#endif
     }
 }
 
+template <bool use_fp16>
 static __global__ void tp_add_kernel(
         const float * __restrict__ self,
         float       * __restrict__ dst,
-        const volatile uint32_t * seq,
-        const volatile float    * pay,
+        const uint32_t * seq,
+        const void     * pay_raw,
         const int n_embd,
         const int n_max,
         const int row0,
@@ -155,17 +245,252 @@ static __global__ void tp_add_kernel(
     const int r   = blockIdx.x;
     const int row = row0 + r;
     const int tid = threadIdx.x;
+    const float * src_row = self + (size_t) row * n_embd;
+    float       * out_row = dst  + (size_t) row * n_embd;
     if (!ok) {
-        for (int j = tid; j < n_embd; j += blockDim.x) {
-            dst[(size_t) row * n_embd + j] = self[(size_t) row * n_embd + j];
+        const int n4 = n_embd / 4;
+        for (int j = tid; j < n4; j += blockDim.x) {
+            ((float4 *) out_row)[j] = ((const float4 *) src_row)[j];
         }
         return;
     }
-    const uint32_t mine   = seq[self_idx * n_max + r];
+    const uint32_t mine   = ((const volatile uint32_t *) seq)[self_idx * n_max + r];
     const int      parity = (int) (mine & 1);
-    const volatile float * peer_pay = pay + ((size_t) ((1 - self_idx) * 2 + parity) * n_max + r) * n_embd;
-    for (int j = tid; j < n_embd; j += blockDim.x) {
-        dst[(size_t) row * n_embd + j] = self[(size_t) row * n_embd + j] + peer_pay[j];
+    if constexpr (use_fp16) {
+        const half * peer_pay = (const half *) pay_raw + ((size_t) ((1 - self_idx) * 2 + parity) * n_max + r) * n_embd;
+        const int n8 = n_embd / 8;
+        for (int j = tid; j < n8; j += blockDim.x) {
+#if defined(GGML_USE_HIP)
+            const tp_u32x4 v = __builtin_nontemporal_load(((const tp_u32x4 *) peer_pay) + j);
+            uint4 pack = {v[0], v[1], v[2], v[3]};
+#else
+            const uint4 pack = ((const uint4 *) peer_pay)[j];
+#endif
+            half2 h0, h1, h2, h3;
+            *(uint32_t *) &h0 = pack.x;
+            *(uint32_t *) &h1 = pack.y;
+            *(uint32_t *) &h2 = pack.z;
+            *(uint32_t *) &h3 = pack.w;
+            const float2 f0 = __half22float2(h0);
+            const float2 f1 = __half22float2(h1);
+            const float2 f2 = __half22float2(h2);
+            const float2 f3 = __half22float2(h3);
+            float4 a = ((const float4 *) src_row)[j * 2 + 0];
+            float4 b = ((const float4 *) src_row)[j * 2 + 1];
+            a.x += f0.x; a.y += f0.y; a.z += f1.x; a.w += f1.y;
+            b.x += f2.x; b.y += f2.y; b.z += f3.x; b.w += f3.y;
+            ((float4 *) out_row)[j * 2 + 0] = a;
+            ((float4 *) out_row)[j * 2 + 1] = b;
+        }
+    } else {
+        const float * peer_pay = (const float *) pay_raw + ((size_t) ((1 - self_idx) * 2 + parity) * n_max + r) * n_embd;
+        const int n4 = n_embd / 4;
+        for (int j = tid; j < n4; j += blockDim.x) {
+#if defined(GGML_USE_HIP)
+            const tp_f32x4 a = ((const tp_f32x4 *) src_row)[j];
+            const tp_f32x4 b = __builtin_nontemporal_load(((const tp_f32x4 *) peer_pay) + j);
+            ((tp_f32x4 *) out_row)[j] = a + b;
+#else
+            const float4 a = ((const float4 *) src_row)[j];
+            const float4 b = ((const float4 *) peer_pay)[j];
+            ((float4 *) out_row)[j] = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+#endif
+        }
+    }
+}
+
+// ---- Fused capture-safe GPU-spin kernel: runs inside captured HIP/CUDA graphs (zero host sync).
+// All Tensile/rocBLAS modules were pre-loaded during eager warmup before capture.
+static __device__ __forceinline__ uint64_t tp_gpu_clock() {
+#if defined(GGML_USE_HIP)
+    return (uint64_t) wall_clock64();
+#else
+    unsigned long long t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    return (uint64_t) t;
+#endif
+}
+
+template <bool use_fp16, bool record_time>
+static __global__ void tp_exchange_spin_kernel(
+        const float * __restrict__ self,
+        float       * __restrict__ dst,
+        uint32_t    * seq,
+        void        * pay_raw,
+        tp_hdr      * hdr,
+        const int n_embd,
+        const int n_max,
+        const int row0,
+        const int self_idx,
+        const uint64_t wait_ticks) {
+    const int r   = blockIdx.x;
+    const int row = row0 + r;
+    const int tid = threadIdx.x;
+
+    uint64_t t_start = 0, t_after_write = 0, t_after_spin = 0;
+    if constexpr (record_time) {
+        if (tid == 0 && r == 0) {
+            t_start = tp_gpu_clock();
+        }
+    }
+
+    __shared__ uint32_t s_mine;
+    __shared__ int      s_ok;
+    if (tid == 0) {
+        s_mine = ((volatile uint32_t *) seq)[self_idx * n_max + r] + 1;
+        s_ok   = 1;
+    }
+    __syncthreads();
+    const uint32_t mine   = s_mine;
+    const int      parity = (int) (mine & 1);
+
+    const float * src_row = self + (size_t) row * n_embd;
+    if constexpr (use_fp16) {
+        half * my_pay = (half *) pay_raw + ((size_t) (self_idx * 2 + parity) * n_max + r) * n_embd;
+        const int n8 = n_embd / 8;
+        for (int j = tid; j < n8; j += blockDim.x) {
+            const float4 a = ((const float4 *) src_row)[j * 2 + 0];
+            const float4 b = ((const float4 *) src_row)[j * 2 + 1];
+            half2 h0 = __floats2half2_rn(a.x, a.y);
+            half2 h1 = __floats2half2_rn(a.z, a.w);
+            half2 h2 = __floats2half2_rn(b.x, b.y);
+            half2 h3 = __floats2half2_rn(b.z, b.w);
+            uint4 pack;
+            pack.x = *(uint32_t *) &h0;
+            pack.y = *(uint32_t *) &h1;
+            pack.z = *(uint32_t *) &h2;
+            pack.w = *(uint32_t *) &h3;
+#if defined(GGML_USE_HIP)
+            tp_u32x4 v = {pack.x, pack.y, pack.z, pack.w};
+            __builtin_nontemporal_store(v, ((tp_u32x4 *) my_pay) + j);
+#else
+            ((uint4 *) my_pay)[j] = pack;
+#endif
+        }
+    } else {
+        float * my_pay = (float *) pay_raw + ((size_t) (self_idx * 2 + parity) * n_max + r) * n_embd;
+        const int n4 = n_embd / 4;
+        for (int j = tid; j < n4; j += blockDim.x) {
+#if defined(GGML_USE_HIP)
+            const tp_f32x4 v = ((const tp_f32x4 *) src_row)[j];
+            __builtin_nontemporal_store(v, ((tp_f32x4 *) my_pay) + j);
+#else
+            ((float4 *) my_pay)[j] = ((const float4 *) src_row)[j];
+#endif
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        __threadfence_system();
+#if defined(GGML_USE_HIP)
+        __hip_atomic_store(&seq[self_idx * n_max + r], mine, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
+        ((volatile uint32_t *) seq)[self_idx * n_max + r] = mine;
+        __threadfence_system();
+#endif
+        if constexpr (record_time) {
+            if (r == 0) {
+                t_after_write = tp_gpu_clock();
+            }
+        }
+        uint32_t * peer_seq_p = &seq[(1 - self_idx) * n_max + r];
+        const uint64_t t0 = tp_gpu_clock();
+        uint32_t peer = 0;
+        while (true) {
+#if defined(GGML_USE_HIP)
+            peer = __hip_atomic_load(peer_seq_p, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
+            peer = *(volatile uint32_t *) peer_seq_p;
+#endif
+            if ((int32_t) (peer - mine) >= 0) {
+                break;
+            }
+            const uint64_t now_t = tp_gpu_clock();
+            if (now_t > t0 && (now_t - t0) > wait_ticks) {
+                s_ok = 0;
+                if (atomicCAS(&hdr->err, 0u, 1u) == 0u) {
+                    hdr->rank = self_idx;
+                    hdr->row  = row;
+                    hdr->mine = mine;
+                    hdr->peer = peer;
+                    __threadfence_system();
+                }
+                break;
+            }
+#if defined(GGML_USE_HIP)
+            __builtin_amdgcn_s_sleep(1);
+#endif
+        }
+        __threadfence_system();
+        if constexpr (record_time) {
+            if (r == 0) {
+                t_after_spin = tp_gpu_clock();
+            }
+        }
+    }
+    __syncthreads();
+
+    float * out_row = dst + (size_t) row * n_embd;
+    const int ok = s_ok;
+    if constexpr (use_fp16) {
+        const half * peer_pay = (const half *) pay_raw + ((size_t) ((1 - self_idx) * 2 + parity) * n_max + r) * n_embd;
+        const int n8 = n_embd / 8;
+        for (int j = tid; j < n8; j += blockDim.x) {
+            float4 a = ((const float4 *) src_row)[j * 2 + 0];
+            float4 b = ((const float4 *) src_row)[j * 2 + 1];
+            if (ok) {
+#if defined(GGML_USE_HIP)
+                const tp_u32x4 v = __builtin_nontemporal_load(((const tp_u32x4 *) peer_pay) + j);
+                uint4 pack = {v[0], v[1], v[2], v[3]};
+#else
+                const uint4 pack = ((const uint4 *) peer_pay)[j];
+#endif
+                half2 h0, h1, h2, h3;
+                *(uint32_t *) &h0 = pack.x;
+                *(uint32_t *) &h1 = pack.y;
+                *(uint32_t *) &h2 = pack.z;
+                *(uint32_t *) &h3 = pack.w;
+                const float2 f0 = __half22float2(h0);
+                const float2 f1 = __half22float2(h1);
+                const float2 f2 = __half22float2(h2);
+                const float2 f3 = __half22float2(h3);
+                a.x += f0.x; a.y += f0.y; a.z += f1.x; a.w += f1.y;
+                b.x += f2.x; b.y += f2.y; b.z += f3.x; b.w += f3.y;
+            }
+            ((float4 *) out_row)[j * 2 + 0] = a;
+            ((float4 *) out_row)[j * 2 + 1] = b;
+        }
+    } else {
+        const float * peer_pay = (const float *) pay_raw + ((size_t) ((1 - self_idx) * 2 + parity) * n_max + r) * n_embd;
+        const int n4 = n_embd / 4;
+        for (int j = tid; j < n4; j += blockDim.x) {
+#if defined(GGML_USE_HIP)
+            tp_f32x4 a = ((const tp_f32x4 *) src_row)[j];
+            if (ok) {
+                a += __builtin_nontemporal_load(((const tp_f32x4 *) peer_pay) + j);
+            }
+            ((tp_f32x4 *) out_row)[j] = a;
+#else
+            float4 a = ((const float4 *) src_row)[j];
+            if (ok) {
+                const float4 b = ((const float4 *) peer_pay)[j];
+                a.x += b.x; a.y += b.y; a.z += b.z; a.w += b.w;
+            }
+            ((float4 *) out_row)[j] = a;
+#endif
+        }
+    }
+    if constexpr (record_time) {
+        __syncthreads();
+        if (tid == 0 && r == 0) {
+            const uint64_t t_end = tp_gpu_clock();
+            atomicAdd(&hdr->spin_write_ticks[self_idx], (unsigned long long) (t_after_write - t_start));
+            atomicAdd(&hdr->spin_wait_ticks[self_idx],  (unsigned long long) (t_after_spin  - t_after_write));
+            atomicAdd(&hdr->spin_add_ticks[self_idx],   (unsigned long long) (t_end         - t_after_spin));
+            atomicAdd(&hdr->spin_total_ticks[self_idx], (unsigned long long) (t_end         - t_start));
+            atomicAdd(&hdr->spin_count[self_idx],       1ull);
+        }
     }
 }
 
@@ -180,6 +505,7 @@ void ggml_cuda_op_tp_add_peer(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     GGML_ASSERT(self_idx == 0 || self_idx == 1);
     GGML_ASSERT(g_tp_mem && "ggml_backend_cuda_tp_init was not called");
     GGML_ASSERT(n_embd == g_tp_n_embd);
+    GGML_ASSERT(n_embd % 8 == 0);
 
     if (n_tokens == 0 || n_embd == 0) {
         return;
@@ -188,12 +514,60 @@ void ggml_cuda_op_tp_add_peer(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     const float * self_d = (const float *) self->data;
     float       * dst_d  = (float *) dst->data;
     uint32_t    * seq    = tp_seq_ptr();
-    float       * pay    = tp_pay_ptr();
-    const int block = std::min(n_embd, 1024);
-    const uint64_t timeout_ms = tp_timeout_ms();
-    // GGML_TP_TIME=1: GPU time of the publish and add kernels (events around each, so the layer compute
-    // before them is not included) and the host wait for the peer. One line per 96 exchanges, a full step.
-    static const bool time_on = getenv("GGML_TP_TIME") && atoi(getenv("GGML_TP_TIME")) != 0;
+    void        * pay    = (void *) tp_pay_ptr();
+    tp_hdr      * hdr    = tp_hdr_ptr();
+
+    static const bool use_fp16   = getenv("GGML_TP_FP16") && atoi(getenv("GGML_TP_FP16")) != 0;
+    static const bool force_spin = getenv("GGML_TP_FORCE_SPIN") && atoi(getenv("GGML_TP_FORCE_SPIN")) != 0;
+    const bool time_on           = tp_time_enabled();
+    const uint64_t timeout_ms    = tp_timeout_ms();
+
+    bool is_capturing = false;
+#if defined(GGML_USE_HIP)
+    hipStreamCaptureStatus cap_st = hipStreamCaptureStatusNone;
+    if (hipStreamIsCapturing(ctx.stream(), &cap_st) == hipSuccess && cap_st != hipStreamCaptureStatusNone) {
+        is_capturing = true;
+    }
+#else
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(ctx.stream(), &cap_st) == cudaSuccess && cap_st != cudaStreamCaptureStatusNone) {
+        is_capturing = true;
+    }
+#endif
+
+    // Capture path (or GGML_TP_FORCE_SPIN=1 for small decode batches): single fused GPU-spin kernel.
+    // All Tensile/rocBLAS modules were pre-loaded during the eager warmup pass.
+    if ((is_capturing || force_spin) && n_tokens <= 32 && n_tokens <= (int) g_tp_n_max) {
+        const int block = use_fp16 ? std::min(n_embd / 8, 256) : std::min(n_embd / 4, 256);
+#if defined(GGML_USE_HIP)
+        // 100 MHz clock on gfx1100; cap spin wait at min(timeout_ms, 15000 ms) so hangs abort cleanly
+        const uint64_t wait_ticks = std::min<uint64_t>(timeout_ms, 15000ull) * 100000ull;
+#else
+        const uint64_t wait_ticks = std::min<uint64_t>(timeout_ms, 15000ull) * 1000000ull;
+#endif
+        if (use_fp16) {
+            if (time_on) {
+                tp_exchange_spin_kernel<true, true><<<n_tokens, block, 0, ctx.stream()>>>(
+                    self_d, dst_d, seq, pay, hdr, n_embd, (int) g_tp_n_max, 0, self_idx, wait_ticks);
+            } else {
+                tp_exchange_spin_kernel<true, false><<<n_tokens, block, 0, ctx.stream()>>>(
+                    self_d, dst_d, seq, pay, hdr, n_embd, (int) g_tp_n_max, 0, self_idx, wait_ticks);
+            }
+        } else {
+            if (time_on) {
+                tp_exchange_spin_kernel<false, true><<<n_tokens, block, 0, ctx.stream()>>>(
+                    self_d, dst_d, seq, pay, hdr, n_embd, (int) g_tp_n_max, 0, self_idx, wait_ticks);
+            } else {
+                tp_exchange_spin_kernel<false, false><<<n_tokens, block, 0, ctx.stream()>>>(
+                    self_d, dst_d, seq, pay, hdr, n_embd, (int) g_tp_n_max, 0, self_idx, wait_ticks);
+            }
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+
+    // Eager / prefill fallback: deadlock-safe publish + host wait + add (vectorized 16B transfers).
+    const int block = use_fp16 ? std::min(n_embd / 8, 256) : std::min(n_embd / 4, 256);
     struct tp_time_acc {
         hipEvent_t pub0 = nullptr, pub1 = nullptr, add0 = nullptr, add1 = nullptr;
         bool add_pending = false;
@@ -208,14 +582,18 @@ void ggml_cuda_op_tp_add_peer(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         CUDA_CHECK(hipEventCreate(&ta->add0));
         CUDA_CHECK(hipEventCreate(&ta->add1));
     }
-    // a batch larger than the rows the memory holds goes in chunks: both ranks see the same batch, so both chunk it
-    // the same way and every chunk is one exchange round of its own
+    static const int eager_stride = getenv("GGML_TP_TIME_N") ? std::max(1, atoi(getenv("GGML_TP_TIME_N"))) : 96;
+
     for (int row0 = 0; row0 < n_tokens; row0 += (int) g_tp_n_max) {
         const int rows = std::min((int) g_tp_n_max, n_tokens - row0);
         if (ta) {
             CUDA_CHECK(hipEventRecord(ta->pub0, ctx.stream()));
         }
-        tp_publish_kernel<<<rows, block, 0, ctx.stream()>>>(self_d, seq, pay, n_embd, (int) g_tp_n_max, row0, self_idx);
+        if (use_fp16) {
+            tp_publish_kernel<true><<<rows, block, 0, ctx.stream()>>>(self_d, seq, pay, n_embd, (int) g_tp_n_max, row0, self_idx);
+        } else {
+            tp_publish_kernel<false><<<rows, block, 0, ctx.stream()>>>(self_d, seq, pay, n_embd, (int) g_tp_n_max, row0, self_idx);
+        }
         CUDA_CHECK(cudaGetLastError());
         if (ta) {
             CUDA_CHECK(hipEventRecord(ta->pub1, ctx.stream()));
@@ -243,7 +621,7 @@ void ggml_cuda_op_tp_add_peer(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         uint32_t bad_mine = 0, bad_peer = 0;
         for (int r = 0; r < rows; ++r) {
             const uint32_t mine = ((volatile uint32_t *) seq)[self_idx * (int) g_tp_n_max + r];
-            uint32_t peer = ((volatile uint32_t *) seq)[(1 - self_idx) * (int) g_tp_n_max + r];
+            uint32_t peer = __atomic_load_n(&seq[(1 - self_idx) * (int) g_tp_n_max + r], __ATOMIC_ACQUIRE);
             while ((int32_t) (peer - mine) < 0) {
                 if (tp_now_ms() - t0 > timeout_ms) {
                     bad = row0 + r;
@@ -251,7 +629,7 @@ void ggml_cuda_op_tp_add_peer(ggml_backend_cuda_context & ctx, ggml_tensor * dst
                     bad_peer = peer;
                     break;
                 }
-                peer = ((volatile uint32_t *) seq)[(1 - self_idx) * (int) g_tp_n_max + r];
+                peer = __atomic_load_n(&seq[(1 - self_idx) * (int) g_tp_n_max + r], __ATOMIC_ACQUIRE);
             }
             if (bad >= 0) {
                 break;
@@ -269,7 +647,11 @@ void ggml_cuda_op_tp_add_peer(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         if (ta) {
             CUDA_CHECK(hipEventRecord(ta->add0, ctx.stream()));
         }
-        tp_add_kernel<<<rows, block, 0, ctx.stream()>>>(self_d, dst_d, seq, pay, n_embd, (int) g_tp_n_max, row0, self_idx, bad < 0);
+        if (use_fp16) {
+            tp_add_kernel<true><<<rows, block, 0, ctx.stream()>>>(self_d, dst_d, seq, pay, n_embd, (int) g_tp_n_max, row0, self_idx, bad < 0);
+        } else {
+            tp_add_kernel<false><<<rows, block, 0, ctx.stream()>>>(self_d, dst_d, seq, pay, n_embd, (int) g_tp_n_max, row0, self_idx, bad < 0);
+        }
         CUDA_CHECK(cudaGetLastError());
         if (ta) {
             CUDA_CHECK(hipEventRecord(ta->add1, ctx.stream()));
@@ -279,9 +661,9 @@ void ggml_cuda_op_tp_add_peer(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             const uint64_t now_us = (uint64_t) ts.tv_sec * 1000000ull + (uint64_t) ts.tv_nsec / 1000ull;
             ta->wait_us += (double) now_us - (double) wait_t0_us;
             ta->n += 1;
-            if (ta->n % 96 == 0) {
-                const double inv = 1.0 / 96.0;
-                fprintf(stderr, "tp time: rank %d  per exchange publish %.2f us, peer wait %.2f us, add %.2f us\n",
+            if (ta->n % eager_stride == 0) {
+                const double inv = 1.0 / (double) eager_stride;
+                fprintf(stderr, "tp eager: rank %d  per exchange publish %.2f us, peer wait %.2f us, add %.2f us\n",
                         self_idx, ta->pub_us * inv, ta->wait_us * inv, ta->add_us * inv);
                 ta->pub_us = ta->add_us = ta->wait_us = 0;
             }

@@ -786,6 +786,12 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
         return;
     }
 
+    // TP rank 1: rank 0 owns the head, logits, samplers, and MTP draft
+    if (llama_tp_get_rank() == 1) {
+        ggml_build_forward_expand(gf, res_hc);
+        return;
+    }
+
     // the MTP head reads the hc-wide residual, before the final mixer
     res->t_h_nextn = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);
     cb(res->t_h_nextn, "h_nextn", -1);

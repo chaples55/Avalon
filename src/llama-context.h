@@ -355,7 +355,7 @@ private:
     bool                     tp_quit  = false;
     bool                     tp_first = true;
     const llama_ubatch *     tp_ub    = nullptr;
-    llama_memory_context_ptr tp_m1_worker;
+    llama_memory_context_i * tp_m1_worker = nullptr;
     ggml_context_ptr        stage_ctx;
     ggml_backend_buffer_ptr stage_buf_out[2];
     ggml_backend_buffer_ptr stage_buf_in[2];

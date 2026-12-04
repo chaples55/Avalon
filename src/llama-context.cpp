@@ -3009,6 +3009,16 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         break;
     }
 
+    llama_memory_context_ptr tp_mctx1;
+    if (tp_rank1) {
+        tp_rank1->memory_update(false);
+        tp_mctx1 = tp_rank1->memory->init_batch(*balloc, n_ubatch_cur, embd_all);
+        if (!tp_mctx1 || llama_memory_status_is_fail(tp_mctx1->get_status())) {
+            LLAMA_LOG_ERROR("%s: tensor-parallel: rank 1 memory context failed\n", __func__);
+            return -4;
+        }
+    }
+
     // pipeline stages, a prompt batch: the MTP draft takes its nextn rows ubatch by ubatch (nextn_cb), the
     // host buffer none of them; otherwise it holds them all (grown to the batch)
     llama_nextn_rows final_q = {};
@@ -3218,7 +3228,6 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 }
             }
         } else {
-            llama_memory_context_ptr mctx1;
             if (tp_rank1) {
                 // TP (plan T3): rank 1 runs the same ubatch concurrently on the second card;
                 // the exchange kernels rendezvous mid-graph, so enqueue rank 1 first
@@ -3231,13 +3240,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                             if (tp_quit) {
                                 return;
                             }
-                            const llama_ubatch ub  = *tp_ub;
-                            auto                 m1 = std::move(tp_m1_worker);
+                            const llama_ubatch ub = *tp_ub;
+                            llama_memory_context_i * m1 = tp_m1_worker;
                             tp_have = false;
                             lk.unlock();
                             ggml_status st1 = GGML_STATUS_SUCCESS;
-                            const bool ok = tp_rank1->process_ubatch(ub, ctx_type_to_graph_type(cparams.ctx_type), m1.get(), st1);
-                            m1.reset();
+                            const bool ok = tp_rank1->process_ubatch(ub, ctx_type_to_graph_type(cparams.ctx_type), m1, st1);
                             lk.lock();
                             tp_ok       = ok;
                             tp_finished = true;
@@ -3249,15 +3257,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                     llama_tp_slots_reset();
                     tp_first = false;
                 }
-                mctx1 = tp_rank1->memory->init_batch(*balloc, n_ubatch_cur, embd_all);
-                if (!mctx1 || llama_memory_status_is_fail(mctx1->get_status())) {
-                    LLAMA_LOG_ERROR("%s: tensor-parallel: rank 1 memory context failed\n", __func__);
-                    return -4;
-                }
                 {
                     std::lock_guard<std::mutex> lk(tp_mtx);
                     tp_ub         = &ubatch;
-                    tp_m1_worker  = std::move(mctx1);
+                    tp_m1_worker  = tp_mctx1.get();
                     // rank 1 never runs decode(), which sets n_outputs: without it rank 1 crops the last layer to zero
                     // rows and skips that layer's FFN exchange, which rank 0 then waits for
                     tp_rank1->n_outputs = n_outputs;
@@ -3608,6 +3611,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         if (!snaps.empty()) {
             seq_snapshots_capture(ubatch);
+        }
+        if (tp_mctx1) {
+            tp_mctx1->next();
         }
     } while (mctx->next());
     kv_rows_ahead = 0;
