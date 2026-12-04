@@ -60,6 +60,8 @@ GGML_BACKEND_API bool     ggml_backend_cuda_tp_init(int64_t n_embd, int64_t n_ma
 GGML_BACKEND_API void     ggml_backend_cuda_tp_reset(void);
 GGML_BACKEND_API bool     ggml_backend_cuda_tp_check(char * msg, size_t n);
 GGML_BACKEND_API uint32_t ggml_backend_cuda_tp_seq(int rank, int row);
+GGML_BACKEND_API void     ggml_backend_cuda_h2d_batch_begin(void);
+GGML_BACKEND_API void     ggml_backend_cuda_h2d_batch_end(void);
 #ifdef __cplusplus
 }
 #endif

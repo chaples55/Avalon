@@ -8,6 +8,7 @@
 #include "llama-cparams.h"
 #include "llama-sampler.h"
 #include "../ggml/src/ggml-backend-moe-cache.h"
+#include "ggml-cuda.h"
 
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
@@ -1546,6 +1547,10 @@ void llm_graph_result::reset() {
 }
 
 void llm_graph_result::set_inputs(const llama_ubatch * ubatch) {
+    struct h2d_batch_guard {
+        h2d_batch_guard()  { ggml_backend_cuda_h2d_batch_begin(); }
+        ~h2d_batch_guard() { ggml_backend_cuda_h2d_batch_end(); }
+    } h2d_guard;
     // DIAGNOSTIC (LLAMA_UBATCH_TIMING=1): the host time of each input of a ubatch of more than 1024 tokens
     static const bool timing = getenv("LLAMA_UBATCH_TIMING") && atoi(getenv("LLAMA_UBATCH_TIMING")) != 0;
     const bool t_on = timing && ubatch->n_tokens > 1024;

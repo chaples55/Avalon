@@ -1721,8 +1721,19 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         if (adapt_on) {
             adapt.assign(n_seq, adapt_state{});
             // the GPU's part fitted on 21 Nov. (RX 7900 XT, the QSA decode op, n_max 1 - 4, four texts; 0 drafts: 1 - (2 - 1)),
-            // then +2.5 ms a draft
-            static const double G0[] = { 12.70, 14.79, 16.88, 19.11, 21.58 };
+            // then +2.5 ms a draft; under LLAMA_TP=1 use dual-GPU TP baseline curve (override with LLAMA_MTP_ADAPT_G0)
+            const bool tp_on = getenv("LLAMA_TP") && atoi(getenv("LLAMA_TP")) != 0;
+            double G0[5] = { 12.70, 14.79, 16.88, 19.11, 21.58 };
+            if (tp_on) {
+                const double G_tp[5] = { 14.20, 16.30, 18.40, 20.50, 22.50 };
+                for (int k = 0; k < 5; ++k) { G0[k] = G_tp[k]; }
+            }
+            if (const char * g_env = getenv("LLAMA_MTP_ADAPT_G0")) {
+                double p[5] = {};
+                if (sscanf(g_env, "%lf,%lf,%lf,%lf,%lf", &p[0], &p[1], &p[2], &p[3], &p[4]) == 5) {
+                    for (int k = 0; k < 5; ++k) { G0[k] = p[k]; }
+                }
+            }
             for (int k = 0; k <= ADAPT_KMAX; ++k) {
                 adapt_T[k] = k <= 4 ? G0[k] : G0[4] + 2.5*(k - 4);
             }

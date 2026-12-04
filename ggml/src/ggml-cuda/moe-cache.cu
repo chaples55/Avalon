@@ -5199,14 +5199,40 @@ static bool moe_cache_enqueue_locked(
         }
     };
 
+    static const bool guest_boost = !getenv("GGML_CUDA_MOE_GUEST_BOOST") || atoi(getenv("GGML_CUDA_MOE_GUEST_BOOST")) != 0;
+    if (guest_boost && layer->guest) {
+        const uint16_t cap = session.config.lfu ? (uint16_t) session.config.lfu_cap : std::numeric_limits<uint16_t>::max();
+        freq = std::max(freq, cap);
+    }
+
     int slot_index = -1;
     if (!pool.free_slots.empty()) {
         slot_index = pool.free_slots.back();
         pool.free_slots.pop_back();
     } else if (allow_eviction) {
         int candidate = pool.lru_head;
-        while (candidate >= 0 && pool.slots[candidate].readers > 0) {
-            candidate = pool.slots[candidate].next;
+        int first_non_reader = -1;
+        int guest_skipped = 0;
+        while (candidate >= 0) {
+            if (pool.slots[candidate].readers > 0) {
+                candidate = pool.slots[candidate].next;
+                continue;
+            }
+            if (first_non_reader < 0) {
+                first_non_reader = candidate;
+            }
+            if (guest_boost && !layer->guest && guest_skipped < 128) {
+                const moe_cache_layer * vl = moe_cache_layer_of(device, pool.slots[candidate].key.tensor);
+                if (vl && vl->guest) {
+                    guest_skipped++;
+                    candidate = pool.slots[candidate].next;
+                    continue;
+                }
+            }
+            break;
+        }
+        if (candidate < 0) {
+            candidate = first_non_reader;
         }
         if (candidate < 0) {
             device.insert_skips++;
@@ -5579,13 +5605,18 @@ static int moe_cache_lookup_or_queue_locked(
     }
     demand->expert_size = expert_size;
     demand->count += demand->count < freq_cap;
+    static const bool guest_boost = !getenv("GGML_CUDA_MOE_GUEST_BOOST") || atoi(getenv("GGML_CUDA_MOE_GUEST_BOOST")) != 0;
+    const moe_cache_layer * qlayer = guest_boost ? moe_cache_layer_of(device, host_base) : nullptr;
+    const bool is_guest = guest_boost && qlayer && qlayer->guest;
     const int initial_admit_after =
-        pool.covers_all_entries && !session.config.admit_after_explicit
+        (is_guest || (pool.covers_all_entries && !session.config.admit_after_explicit))
             ? 1 : session.config.admit_after;
     const bool contest = session.config.lfu && pool.free_slots.empty();
-    const int admit_after = pool.free_slots.empty() && !contest
-        ? std::max(initial_admit_after, session.config.readmit_after)
-        : initial_admit_after;
+    const int admit_after = is_guest
+        ? 1
+        : (pool.free_slots.empty() && !contest
+            ? std::max(initial_admit_after, session.config.readmit_after)
+            : initial_admit_after);
     if (demand->count < admit_after) {
         device.admission_skips++;
         return -1;

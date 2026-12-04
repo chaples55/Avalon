@@ -1104,8 +1104,127 @@ static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer
     return GGML_STATUS_SUCCESS;
 }
 
+struct ggml_cuda_h2d_desc {
+    void   * dst;
+    uint32_t off;
+    uint32_t size;
+};
+static constexpr int    GGML_CUDA_H2D_MAX_DESCS   = 64;
+static constexpr size_t GGML_CUDA_H2D_DESC_BYTES  = 4096;
+static constexpr size_t GGML_CUDA_H2D_STAGE_BYTES = 1u << 20;
+static constexpr size_t GGML_CUDA_H2D_MAX_SINGLE  = 256u << 10;
+
+static __global__ void k_ggml_cuda_h2d_scatter(
+        const ggml_cuda_h2d_desc * __restrict__ descs,
+        const char * __restrict__ stage,
+        int n_descs) {
+    const int idx = blockIdx.x;
+    if (idx >= n_descs) {
+        return;
+    }
+    const ggml_cuda_h2d_desc d = descs[idx];
+    char * dst = (char *) d.dst;
+    const char * src = stage + d.off;
+    const uint32_t n = d.size;
+    const uint32_t tid = threadIdx.x;
+    if ((((uintptr_t) dst | (uintptr_t) src) & 15u) == 0u) {
+        const uint32_t n16 = n >> 4;
+        for (uint32_t i = tid; i < n16; i += blockDim.x) {
+            ((int4 *) dst)[i] = ((const int4 *) src)[i];
+        }
+        for (uint32_t i = (n16 << 4) + tid; i < n; i += blockDim.x) {
+            dst[i] = src[i];
+        }
+    } else {
+        for (uint32_t i = tid; i < n; i += blockDim.x) {
+            dst[i] = src[i];
+        }
+    }
+}
+
+struct ggml_cuda_h2d_batch_state {
+    int    depth = 0;
+    void * h_mem[GGML_CUDA_MAX_DEVICES]   = {};
+    void * d_mem[GGML_CUDA_MAX_DEVICES]   = {};
+    int    n_descs[GGML_CUDA_MAX_DEVICES] = {};
+    size_t used[GGML_CUDA_MAX_DEVICES]    = {};
+    bool   oom[GGML_CUDA_MAX_DEVICES]     = {};
+};
+static thread_local ggml_cuda_h2d_batch_state g_h2d_batch;
+
+static bool ggml_cuda_h2d_batch_ensure(int device) {
+    if (g_h2d_batch.h_mem[device] && g_h2d_batch.d_mem[device]) {
+        return true;
+    }
+    if (g_h2d_batch.oom[device]) {
+        return false;
+    }
+    ggml_cuda_set_device(device);
+    const size_t total = GGML_CUDA_H2D_DESC_BYTES + GGML_CUDA_H2D_STAGE_BYTES;
+    void * h = nullptr;
+    void * d = nullptr;
+#if defined(GGML_USE_HIP)
+    if (hipHostMalloc(&h, total, hipHostMallocMapped | hipHostMallocPortable) != hipSuccess ||
+        hipHostGetDevicePointer(&d, h, 0) != hipSuccess) {
+        if (h) { (void) hipHostFree(h); }
+        (void) hipGetLastError();
+        g_h2d_batch.oom[device] = true;
+        return false;
+    }
+#else
+    if (cudaHostAlloc(&h, total, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+        cudaHostGetDevicePointer(&d, h, 0) != cudaSuccess) {
+        if (h) { (void) cudaFreeHost(h); }
+        (void) cudaGetLastError();
+        g_h2d_batch.oom[device] = true;
+        return false;
+    }
+#endif
+    g_h2d_batch.h_mem[device] = h;
+    g_h2d_batch.d_mem[device] = d;
+    return true;
+}
+
+static void ggml_cuda_h2d_batch_flush_dev(int device) {
+    const int n = g_h2d_batch.n_descs[device];
+    if (n <= 0) {
+        return;
+    }
+    std::atomic_thread_fence(std::memory_order_release);
+    cudaStream_t st = ggml_cuda_once_stream(device);
+    if (!st) {
+        st = cudaStreamPerThread;
+    }
+    k_ggml_cuda_h2d_scatter<<<n, 256, 0, st>>>(
+        (const ggml_cuda_h2d_desc *) g_h2d_batch.d_mem[device],
+        (const char *) g_h2d_batch.d_mem[device] + GGML_CUDA_H2D_DESC_BYTES,
+        n);
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaStreamSynchronize(st));
+    g_h2d_batch.n_descs[device] = 0;
+    g_h2d_batch.used[device] = 0;
+}
+
+void ggml_backend_cuda_h2d_batch_begin(void) {
+    static const bool on = !getenv("GGML_CUDA_H2D_BATCH") || atoi(getenv("GGML_CUDA_H2D_BATCH")) != 0;
+    if (on) {
+        ++g_h2d_batch.depth;
+    }
+}
+
+void ggml_backend_cuda_h2d_batch_end(void) {
+    if (g_h2d_batch.depth > 0 && --g_h2d_batch.depth == 0) {
+        for (int dev = 0; dev < GGML_CUDA_MAX_DEVICES; ++dev) {
+            if (g_h2d_batch.n_descs[dev] > 0) {
+                ggml_cuda_h2d_batch_flush_dev(dev);
+            }
+        }
+    }
+}
+
 static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+    ggml_cuda_h2d_batch_flush_dev(ctx->device);
 
     ggml_cuda_memset_by_kernel((char *) tensor->data + offset, value, size, ctx->device);
 }
@@ -1162,8 +1281,23 @@ static cudaError_t ggml_cuda_h2d_staged(void * dst, const void * src, size_t siz
 
 static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+    const int dev = ctx->device;
+    if (g_h2d_batch.depth > 0 && size > 0 && size <= GGML_CUDA_H2D_MAX_SINGLE && ggml_cuda_h2d_batch_ensure(dev)) {
+        size_t off = (g_h2d_batch.used[dev] + 15u) & ~(size_t) 15u;
+        if (g_h2d_batch.n_descs[dev] >= GGML_CUDA_H2D_MAX_DESCS || off + size > GGML_CUDA_H2D_STAGE_BYTES) {
+            ggml_cuda_h2d_batch_flush_dev(dev);
+            off = 0;
+        }
+        memcpy((char *) g_h2d_batch.h_mem[dev] + GGML_CUDA_H2D_DESC_BYTES + off, data, size);
+        ((ggml_cuda_h2d_desc *) g_h2d_batch.h_mem[dev])[g_h2d_batch.n_descs[dev]++] = {
+            (char *) tensor->data + offset, (uint32_t) off, (uint32_t) size
+        };
+        g_h2d_batch.used[dev] = off + size;
+        return;
+    }
+    ggml_cuda_h2d_batch_flush_dev(dev);
 
-    cudaStream_t st = ggml_cuda_once_stream(ctx->device);
+    cudaStream_t st = ggml_cuda_once_stream(dev);
     cudaError_t err = cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, st);
     if (err == cudaErrorInvalidValue && size > 0) {
         (void) cudaGetLastError();
@@ -1181,6 +1315,7 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
 
 static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+    ggml_cuda_h2d_batch_flush_dev(ctx->device);
 
     cudaStream_t st = ggml_cuda_once_stream(ctx->device);
     CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, st));
@@ -1190,6 +1325,7 @@ static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, co
 static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer, struct ggml_tensor * tensor, const void * data,
         size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+    ggml_cuda_h2d_batch_flush_dev(ctx->device);
 
     cudaStream_t st = ggml_cuda_once_stream(ctx->device);
     CUDA_CHECK(ggml_cuda_memcpy_2d_h2d_async(
@@ -1200,6 +1336,7 @@ static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
 static void ggml_backend_cuda_buffer_get_tensor_2d(ggml_backend_buffer_t buffer, const struct ggml_tensor * tensor, void * data,
         size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+    ggml_cuda_h2d_batch_flush_dev(ctx->device);
 
     cudaStream_t st = ggml_cuda_once_stream(ctx->device);
     CUDA_CHECK(cudaMemcpy2DAsync(
@@ -1214,6 +1351,8 @@ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, co
     if (ggml_backend_buffer_is_cuda(src->buffer)) {
         ggml_backend_cuda_buffer_context * src_ctx = (ggml_backend_cuda_buffer_context *)src->buffer->context;
         ggml_backend_cuda_buffer_context * dst_ctx = (ggml_backend_cuda_buffer_context *)dst->buffer->context;
+        ggml_cuda_h2d_batch_flush_dev(src_ctx->device);
+        ggml_cuda_h2d_batch_flush_dev(dst_ctx->device);
         // compare the backing physical devices: distinct virtual devices may share one physical GPU,
         // in which case a same-device copy (not a peer copy) is required
         const int src_physical = ggml_cuda_get_physical_device(src_ctx->device);
@@ -1294,6 +1433,7 @@ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, co
 
 static void ggml_backend_cuda_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+    ggml_cuda_h2d_batch_flush_dev(ctx->device);
 
     ggml_cuda_memset_by_kernel(ctx->dev_ptr, value, buffer->size, ctx->device);
 }
