@@ -3946,30 +3946,53 @@ static bool ggml_cuda_pinned_overruns(const void * src, size_t len) {
 
 static void ggml_cuda_bounce_pinned_copy(ggml_backend_cuda_context * cuda_ctx, char * dst, size_t dst_stride,
         const char * src, size_t src_stride, size_t size, size_t n_copies, size_t total) {
-    void * tmp = nullptr;
+    // Persistent pinned bounce slab: never calls hipHostFree during inference
+    // (on ROCm, hipHostFree synchronizes all streams on all devices, which deadlocks
+    // when a TP peer GPU is mid-graph waiting on a host mailbox or spin barrier).
+    static std::mutex bounce_mu;
+    static void * bounce_buf = nullptr;
+    static size_t bounce_cap = 0;
+    constexpr size_t slab_bytes = 4u * 1024u * 1024u;
+    std::lock_guard<std::mutex> lk(bounce_mu);
+    if (!bounce_buf) {
+        void * p = nullptr;
 #if defined(GGML_USE_HIP)
-    if (hipHostAlloc(&tmp, total, hipHostAllocDefault) != hipSuccess) {
+        if (hipHostAlloc(&p, slab_bytes, hipHostAllocDefault) == hipSuccess) {
 #else
-    if (cudaHostAlloc(&tmp, total, cudaHostAllocDefault) != cudaSuccess) {
+        if (cudaHostAlloc(&p, slab_bytes, cudaHostAllocDefault) == cudaSuccess) {
 #endif
-        (void) cudaGetLastError();
-        // no bounce buffer: fall back to the synchronous path (upstream 74989c439 handles pinned boundaries)
+            bounce_buf = p;
+            bounce_cap = slab_bytes;
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
+    if (!bounce_buf) {
         for (size_t i = 0; i < n_copies; i++) {
             CUDA_CHECK(cudaMemcpy(dst + i*dst_stride, (const char *) src + i*src_stride, size, cudaMemcpyHostToDevice));
         }
         return;
     }
-    memcpy(tmp, src, total);
+    ggml_cuda_set_device(cuda_ctx->device);
     cudaStream_t st = ggml_cuda_h2d_sync_stream(cuda_ctx->device);
-    for (size_t i = 0; i < n_copies; i++) {
-        CUDA_CHECK(cudaMemcpyAsync(dst + i*dst_stride, (const char *) tmp + i*src_stride, size, cudaMemcpyHostToDevice, st));
+    if (total <= bounce_cap) {
+        memcpy(bounce_buf, src, total);
+        for (size_t i = 0; i < n_copies; i++) {
+            CUDA_CHECK(cudaMemcpyAsync(dst + i*dst_stride, (const char *) bounce_buf + i*src_stride, size, cudaMemcpyHostToDevice, st));
+        }
+        CUDA_CHECK(cudaStreamSynchronize(st));
+        return;
     }
-    CUDA_CHECK(cudaStreamSynchronize(st));
-#if defined(GGML_USE_HIP)
-    CUDA_CHECK(hipHostFree(tmp));
-#else
-    CUDA_CHECK(cudaFreeHost(tmp));
-#endif
+    for (size_t i = 0; i < n_copies; i++) {
+        size_t off = 0;
+        while (off < size) {
+            const size_t chunk = std::min(bounce_cap, size - off);
+            memcpy(bounce_buf, src + i*src_stride + off, chunk);
+            CUDA_CHECK(cudaMemcpyAsync(dst + i*dst_stride + off, bounce_buf, chunk, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaStreamSynchronize(st));
+            off += chunk;
+        }
+    }
 }
 
 static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
@@ -5962,9 +5985,9 @@ static int ggml_cuda_hc_upmix_match(const ggml_backend_cuda_context * cuda_ctx, 
 // `first` on are the inject (k_inject, computed by the producer), the batched Q8_0 products that read their q8_1 image
 // (the down), and the mix, which the one kernel takes with its gate (ggml_cuda_hc_upmix_match, the same test as when it
 // gets there). GGML_CUDA_HC_XN_LOG=1 says a refusal
-static struct { const void * xn = nullptr; const ggml_tensor * res = nullptr, * w = nullptr; } g_hc_lazy;   // the streams last left so, until their mix
+static thread_local struct { const void * xn = nullptr; const ggml_tensor * res = nullptr, * w = nullptr; } g_hc_lazy;   // the streams last left so, until their mix
 // GGML_CUDA_HC_XN_COUNT=1 (diagnostic): per prompt graph, the normalized streams left unwritten among the hc norms
-static struct { long sites = 0, lazy = 0; } g_hc_xn_count;
+static thread_local struct { long sites = 0, lazy = 0; } g_hc_xn_count;
 static void ggml_cuda_hc_xn_count(const ggml_tensor * mul, bool lazy) {
     if (mul->ne[2] > 256) {
         g_hc_xn_count.sites++;
@@ -6026,7 +6049,7 @@ static bool ggml_cuda_hc_xn_lazy_ok(const ggml_backend_cuda_context * cuda_ctx, 
 // the combined streams of a hyper-connection write (DSV4_HC_POST, [n_embd, hc, T]) as FP16 in the first half of their
 // memory (GGML_CUDA_HC_RES16=0: F32): half the bytes the producer writes, the next producer and the gate + mix kernel
 // read. The streams a producer wrote so, until the next producer has read them
-static std::unordered_set<const void *> g_hc_res16;
+static thread_local std::unordered_set<const void *> g_hc_res16;
 
 // whether the kernel of the gated hc_post, its norm and the next half's inject (ggml_cuda_op_rms_norm_mul_inject) takes
 // the nodes from the SCALE at i; *k_mm: the inject product's node

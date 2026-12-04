@@ -648,7 +648,9 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
     }
 
     ggml_tensor * inp_pos     = build_inp_pos();
-    ggml_tensor * inp_out_ids = stage_last ? build_inp_out_ids() : nullptr;
+    const bool need_out_ids = stage_last &&
+        !(llama_tp_get_rank() == 1 && cparams.embeddings_nextn && !cparams.embeddings_nextn_masked);
+    ggml_tensor * inp_out_ids = need_out_ids ? build_inp_out_ids() : nullptr;
 
     ggml_tensor * res_hc = nullptr;
     if (stage_first) {

@@ -1876,6 +1876,9 @@ void llama_context::set_embeddings_nextn(bool value, bool masked) {
 
     cparams.embeddings_nextn        = value;
     cparams.embeddings_nextn_masked = masked;
+    if (tp_rank1) {
+        tp_rank1->set_embeddings_nextn(value, masked);
+    }
 }
 
 void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
@@ -2954,6 +2957,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         stage_ubatch_for(n_tokens_all);
     }
     sched_reserve();
+    if (tp_rank1 && tp_rank1->sched_need_reserve) {
+        llama_tp_set_rank(1);
+        tp_rank1->sched_reserve();
+        llama_tp_set_rank(0);
+    }
 
     bool did_optimize = false;
 
@@ -3234,6 +3242,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 if (!tp_thread.joinable()) {
                     tp_thread = std::thread([this]() {
                         llama_tp_set_rank(1);   // thread_local rank for the exchange wraps
+                        if (ggml_moe_cache.cpu_team_passive) {
+                            ggml_moe_cache.cpu_team_passive();
+                        }
                         while (true) {
                             std::unique_lock<std::mutex> lk(tp_mtx);
                             tp_cv.wait(lk, [this]() { return tp_have || tp_quit; });

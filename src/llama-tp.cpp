@@ -233,12 +233,16 @@ void apply_rows(const std::string & name, ggml_tensor * t, const llama_model_loa
         memcpy(dst.data() + i * rb, fsrc + r.begin * rb, r.count * rb);
         i += r.count;
     }
-    ggml_backend_buffer_t nb = alloc_private(t, dst_bytes, fallback_dev);
-    if (!nb) {
-        err = "tp: alloc failed for " + name;
-        return;
+    if (t->buffer && !ggml_backend_buffer_is_host(t->buffer) && dst_bytes <= (size_t) full_bytes) {
+        ggml_backend_tensor_set(t, dst.data(), 0, dst_bytes);
+    } else {
+        ggml_backend_buffer_t nb = alloc_private(t, dst_bytes, fallback_dev);
+        if (!nb) {
+            err = "tp: alloc failed for " + name;
+            return;
+        }
+        detach_into(t, nb, dst.data(), dst_bytes);
     }
-    detach_into(t, nb, dst.data(), dst_bytes);
     t->ne[1] = total;
     fix_nb(t);
 }
@@ -274,12 +278,16 @@ void apply_cols(const std::string & name, ggml_tensor * t, const llama_model_loa
             d0 += r.count / blk * ts;
         }
     }
-    ggml_backend_buffer_t nb = alloc_private(t, dst_bytes, fallback_dev);
-    if (!nb) {
-        err = "tp: alloc failed for " + name;
-        return;
+    if (t->buffer && !ggml_backend_buffer_is_host(t->buffer) && dst_bytes <= (size_t) full_bytes) {
+        ggml_backend_tensor_set(t, dst.data(), 0, dst_bytes);
+    } else {
+        ggml_backend_buffer_t nb = alloc_private(t, dst_bytes, fallback_dev);
+        if (!nb) {
+            err = "tp: alloc failed for " + name;
+            return;
+        }
+        detach_into(t, nb, dst.data(), dst_bytes);
     }
-    detach_into(t, nb, dst.data(), dst_bytes);
     t->ne[0] = total;
     fix_nb(t);
 }
@@ -482,7 +490,14 @@ bool llama_tp_post_load(llama_model_base & model, llama_model_loader & ml,
 }
 
 // ---- T3: exchange (the memory belongs to the CUDA/HIP backend, ggml_backend_cuda_tp_*) ----
-static const int TP_NMAX = 1024;   // rows per exchange round; larger batches go in rounds of this size
+static int tp_nmax() {
+    static const int v = [] {
+        const char * e = getenv("GGML_TP_NMAX");
+        int n = e ? atoi(e) : 4096;
+        return n < 256 ? 256 : (n > 16384 ? 16384 : n);
+    }();
+    return v;
+}
 
 ggml_tensor * llama_tp_wrap(struct ggml_context * ctx, struct ggml_tensor * cur, int64_t n_tokens) {
     GGML_UNUSED(n_tokens);
@@ -494,7 +509,7 @@ ggml_tensor * llama_tp_wrap(struct ggml_context * ctx, struct ggml_tensor * cur,
     if (no_sum) {
         return cur;
     }
-    if (!ggml_backend_cuda_tp_init(cur->ne[0], TP_NMAX)) {
+    if (!ggml_backend_cuda_tp_init(cur->ne[0], tp_nmax())) {
         GGML_ABORT("tp: the exchange memory could not be allocated (or n_embd changed)");
     }
     if (!ggml_is_contiguous(cur)) {

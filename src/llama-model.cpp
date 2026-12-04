@@ -2077,6 +2077,56 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         LLAMA_LOG_INFO("%s: tensor-parallel: rank %d of %d - heads %u/%u, gdn %u/%u, shexp %u\n",
                 __func__, params.tp_rank, params.tp_nranks, hparams.n_head(0), hparams.n_head_kv(0),
                 hparams.ssm_n_group, hparams.ssm_dt_rank, hparams.n_ff_shexp);
+
+        // Compact GPU model buffer(s) after in-place TP slicing so the freed ~1.3 GiB/card
+        // goes straight into each GPU's MoE expert cache pool.
+        if (!ml.no_alloc && (!getenv("LLAMA_TP_COMPACT_VRAM") || atoi(getenv("LLAMA_TP_COMPACT_VRAM")) != 0)) {
+            for (auto & [ctx_ptr, bufs] : pimpl->ctxs_bufs) {
+                if (bufs.size() != 1) continue;
+                ggml_backend_buffer_t old_buf = bufs[0].get();
+                if (!old_buf || ggml_backend_buffer_is_host(old_buf)) continue;
+                const size_t old_size = ggml_backend_buffer_get_size(old_buf);
+                const size_t align    = std::max<size_t>(ggml_backend_buffer_get_alignment(old_buf), 64);
+                std::vector<ggml_tensor *> tensors;
+                bool has_views = false;
+                size_t compact_size = 0;
+                ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(old_buf);
+                for (ggml_tensor * t = ggml_get_first_tensor(ctx_ptr.get()); t; t = ggml_get_next_tensor(ctx_ptr.get(), t)) {
+                    if (t->buffer != old_buf) continue;
+                    if (t->view_src != nullptr || t->extra != nullptr) { has_views = true; break; }
+                    compact_size = (compact_size + align - 1) & ~(align - 1);
+                    compact_size += ggml_backend_buft_get_alloc_size(buft, t);
+                    tensors.push_back(t);
+                }
+                compact_size = (compact_size + align - 1) & ~(align - 1);
+                if (!has_views && !tensors.empty() && compact_size + (64u << 20) < old_size) {
+                    ggml_backend_buffer_t new_buf = ggml_backend_buft_alloc_buffer(buft, compact_size);
+                    if (new_buf) {
+                        ggml_backend_buffer_set_usage(new_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                        uint8_t * new_base = (uint8_t *) ggml_backend_buffer_get_base(new_buf);
+                        std::vector<uint8_t> tmp;
+                        size_t off = 0;
+                        for (ggml_tensor * t : tensors) {
+                            off = (off + align - 1) & ~(align - 1);
+                            const size_t nb = ggml_nbytes(t);
+                            const size_t as = ggml_backend_buft_get_alloc_size(buft, t);
+                            if (tmp.size() < nb) tmp.resize(nb);
+                            ggml_backend_tensor_get(t, tmp.data(), 0, nb);
+                            t->buffer = new_buf;
+                            t->data   = new_base + off;
+                            ggml_backend_buffer_init_tensor(new_buf, t);
+                            ggml_backend_tensor_set(t, tmp.data(), 0, nb);
+                            off += as;
+                        }
+                        LLAMA_LOG_INFO("%s: tensor-parallel: compacted %s model buffer %.2f MiB -> %.2f MiB (saved %.2f MiB, %zu tensors)\n",
+                                __func__, ggml_backend_buffer_name(new_buf),
+                                old_size / 1048576.0, compact_size / 1048576.0,
+                                (old_size - compact_size) / 1048576.0, tensors.size());
+                        bufs[0].reset(new_buf);
+                    }
+                }
+            }
+        }
     }
 
     // The PLE table in RAM: read once now, in order, with O_DIRECT into anonymous memory at its mapped address

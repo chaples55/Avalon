@@ -6328,7 +6328,20 @@ static std::once_flag g_tp_owner_once;
 static void moe_tp_owner_init_once() {
     std::call_once(g_tp_owner_once, [] {
         bool seen[64][512] = {};
-        uint32_t pos[64] = {};
+        int acc[64];
+        const char * pct_env = getenv("GGML_TP_EXPERT_PCT0");
+        const int pct0 = pct_env ? std::max(10, std::min(90, atoi(pct_env))) : 50;
+        for (int l = 0; l < 64; l++) {
+            acc[l] = (l & 1) ? 50 : 0;
+        }
+        auto pick_owner = [&](int l) -> uint8_t {
+            acc[l] += pct0;
+            if (acc[l] >= 100) {
+                acc[l] -= 100;
+                return 0;
+            }
+            return 1;
+        };
         size_t r0 = 0, r1 = 0;
         const char * path = moe_cache_preload_path();
         std::vector<moe_cache_ranked_expert> ranking;
@@ -6339,7 +6352,7 @@ static void moe_tp_owner_init_once() {
             for (const auto & r : ranking) {
                 if (r.layer < 64 && r.expert < 512 && !seen[r.layer][r.expert]) {
                     seen[r.layer][r.expert] = true;
-                    const uint8_t owner = (uint8_t) ((r.layer + pos[r.layer]++) & 1);
+                    const uint8_t owner = pick_owner((int) r.layer);
                     g_tp_owner[r.layer][r.expert] = owner;
                     if (owner == 0) r0++; else r1++;
                 }
@@ -6348,14 +6361,14 @@ static void moe_tp_owner_init_once() {
         for (int l = 0; l < 64; l++) {
             for (int e = 0; e < 512; e++) {
                 if (!seen[l][e]) {
-                    const uint8_t owner = (uint8_t) ((l + pos[l]++) & 1);
+                    const uint8_t owner = pick_owner(l);
                     g_tp_owner[l][e] = owner;
                     if (owner == 0) r0++; else r1++;
                 }
             }
         }
-        MOE_CACHE_LOG("[moe-cache] TP disjoint expert partition ready (%s): rank0=%zu rank1=%zu\n",
-                from_ranking ? path : "parity", r0, r1);
+        MOE_CACHE_LOG("[moe-cache] TP disjoint expert partition ready (%s, pct0=%d%%): rank0=%zu rank1=%zu\n",
+                from_ranking ? path : "parity", pct0, r0, r1);
     });
 }
 
@@ -10709,6 +10722,7 @@ static void moe_split_calibrate(moe_hosted_state * st, const int32_t * ids, int 
         st->cpu_scale = st->cal_measured / st->cal_model;
         MOE_CACHE_LOG("[moe-cache] CUDA%d split: CPU rows take %.2f x the model's time (%d layers, %.1f us per layer)\n",
                       st->device->physical, st->cpu_scale.load(), moe_split_cal_layers, st->cal_measured / moe_split_cal_layers);
+
     }
 }
 
@@ -10992,6 +11006,150 @@ static int moe_hosted_tail_skip(moe_hosted_state & st, moe_hosted_layer & layer,
     return keep;
 }
 
+static std::atomic<uint32_t>   g_hosted_gen{0};
+static std::atomic<int>        g_srv_waiters{0};
+static std::mutex &              g_srv_mu = *new std::mutex();
+static std::condition_variable & g_srv_cv = *new std::condition_variable();
+static std::atomic<bool> g_tp_omp_active{false};
+
+static bool moe_tp_par_plan_on() {
+    static const bool on = moe_tp_on() && (!getenv("GGML_CUDA_MOE_TP_PAR_PLAN") || atoi(getenv("GGML_CUDA_MOE_TP_PAR_PLAN")) != 0);
+    return on;
+}
+
+struct moe_hosted_batch_item {
+    moe_hosted_state * st = nullptr;
+    moe_hosted_layer * layer = nullptr;
+    uint32_t seq = 0;
+    uint32_t slot = 0;
+    int rows = 0;
+    int n_tokens = 0;
+    int n_cpu = 0;
+    int pregate_k = 0;
+    int stats_every = 0;
+    int64_t t_arrive = 0;
+    int64_t t_plan = 0;
+    int64_t t_cal = 0;
+    int64_t t_cpu_us = 0;
+    int64_t t_reads = 0;
+};
+
+static void moe_hosted_run_cpu_rows(moe_hosted_state * st, moe_hosted_layer * layer, uint32_t seq,
+                                    int n_cpu, int64_t t_cal, int64_t & t_reads) {
+    std::vector<int32_t> & cpu_rows = st->cpu_rows;
+    std::vector<int32_t> & ids = st->experts;
+    std::vector<float> & out = st->out;
+    std::vector<float> & act = st->act;
+    const size_t q8_row = (size_t) (layer->n_embd / QK8_0) * sizeof(block_q8_0);
+    out.resize((size_t) n_cpu * layer->n_embd);
+    g_session_suppressed++;
+    std::vector<const void *> & src = st->arena_src;
+    std::vector<int> & held = st->arena_held;
+    moe_expert_arena * har = nullptr;
+    src.clear();
+    held.clear();
+    if (!st->device->arenas.empty()) {
+        moe_cache_device & dev = *st->device;
+        const void * key = layer->gate_w->data;
+        struct load { int slot; int32_t e; moe_cache_job job; };
+        std::vector<load> loads;
+        std::vector<std::pair<int32_t, int>> slot_of;
+        const moe_cache_pool * pp = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(st->session->mu);
+            const moe_cache_layer * cl = moe_cache_layer_of(dev, key);
+            const int pi = cl && cl->shape >= 0 ? dev.shapes[cl->shape].pool : -1;
+            har = moe_arena_of(dev, cl);
+            if (har && pi >= 0 && pi < (int) dev.pools.size()) {
+                pp = dev.pools[pi].get();
+                for (int j = 0; j < n_cpu; j++) {
+                    const int32_t e = ids[j];
+                    bool seen = false;
+                    for (const auto & x : slot_of) {
+                        seen = seen || x.first == e;
+                    }
+                    if (seen) {
+                        continue;
+                    }
+                    const int a = har->acquire(moe_cache_key{key, e});
+                    if (a >= 0) {
+                        held.push_back(a);
+                        slot_of.push_back({e, a});
+                        har->cpu_hits++;
+                        continue;
+                    }
+                    moe_cache_job jb;
+                    moe_cache_job_sources(*cl, *pp, e, jb);
+                    if (!moe_arena_wanted(dev, har, jb, *pp)) {
+                        continue;
+                    }
+                    const int t = har->take(moe_cache_key{key, e}, pi);
+                    if (t >= 0) {
+                        loads.push_back({t, e, jb});
+                    }
+                }
+            }
+        }
+        if (!loads.empty()) {
+            std::vector<char> ok(loads.size(), 0);
+            std::vector<std::function<void()>> tasks;
+            for (size_t i = 0; i < loads.size(); i++) {
+                tasks.push_back([&, i] { ok[i] = moe_arena_load(dev, *har, loads[i].slot, loads[i].job, *pp); });
+            }
+            const int64_t t_read = t_cal > 0 ? ggml_time_us() : 0;
+            dev.arena_readers->run(tasks);
+            if (t_cal > 0) {
+                t_reads += ggml_time_us() - t_read;
+            }
+            std::lock_guard<std::mutex> lock(st->session->mu);
+            for (size_t i = 0; i < loads.size(); i++) {
+                if (ok[i]) {
+                    har->commit(loads[i].slot);
+                    const int a = har->acquire(moe_cache_key{key, loads[i].e});
+                    held.push_back(a);
+                    slot_of.push_back({loads[i].e, a});
+                    har->cpu_loads++;
+                } else {
+                    har->abort(loads[i].slot);
+                    har->load_failures++;
+                }
+            }
+        }
+        if (!slot_of.empty()) {
+            src.assign((size_t) 3 * n_cpu, nullptr);
+            for (int j = 0; j < n_cpu; j++) {
+                for (const auto & x : slot_of) {
+                    if (x.first == ids[j]) {
+                        const auto & sl = har->slots[x.second];
+                        src[3 * j + 0] = sl.part[MOE_ROLE_GATE];
+                        src[3 * j + 1] = sl.part[MOE_ROLE_UP];
+                        src[3 * j + 2] = sl.part[MOE_ROLE_DOWN];
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    const int call_rows = 256;
+    for (int j0 = 0; j0 < n_cpu; j0 += call_rows) {
+        const int n = std::min(call_rows, n_cpu - j0);
+        ggml_moe_cache.cpu_experts(layer->gate_w, layer->up_w, layer->down_w,
+                                   moe_hosted_act_f32() ? act.data() + (size_t) j0 * layer->n_embd : nullptr,
+                                   st->act8.data() + (size_t) j0 * q8_row, ids.data() + j0,
+                                   src.empty() ? nullptr : src.data() + (size_t) 3 * j0, 1, n,
+                                   out.data() + (size_t) j0 * layer->n_embd, st->n_threads);
+    }
+    for (const int a : held) {
+        har->release(a);
+    }
+    g_session_suppressed--;
+    for (int j = 0; j < n_cpu; j++) {
+        memcpy(layer->h_res + (size_t) cpu_rows[j] * layer->n_embd, out.data() + (size_t) j * layer->n_embd,
+               layer->n_embd * sizeof(float));
+    }
+    __atomic_store_n(&layer->h_flags[16], seq, __ATOMIC_RELEASE);
+}
+
 static void moe_hosted_serve_one(moe_hosted_state * st, uint32_t seq) {
     if (st->h_split_diag && !st->split_diag_logged && __atomic_load_n(&st->h_split_diag[0], __ATOMIC_ACQUIRE)) {
         st->split_diag_logged = true;
@@ -11112,118 +11270,10 @@ static void moe_hosted_serve_one(moe_hosted_state * st, uint32_t seq) {
                 memcpy(act.data() + (size_t) j * layer->n_embd, layer->h_act + (size_t) t * layer->n_embd, layer->n_embd * sizeof(float));
             }
         }
-        out.resize((size_t) n_cpu * layer->n_embd);
-        g_session_suppressed++;
-        // ARENA: the absent experts the arena holds are read there; the others are read into slots with O_DIRECT first (in
-        // parallel), then computed from them (from the weights when no slot is free). Slots held meanwhile
-        std::vector<const void *> & src = st->arena_src;
-        std::vector<int> & held = st->arena_held;
-        moe_expert_arena * har = nullptr;   // the arena of held
-        src.clear();
-        held.clear();
-        if (!st->device->arenas.empty()) {
-            moe_cache_device & dev = *st->device;
-            const void * key = layer->gate_w->data;
-            struct load { int slot; int32_t e; moe_cache_job job; };
-            std::vector<load> loads;
-            std::vector<std::pair<int32_t, int>> slot_of;   // distinct expert -> its slot
-            const moe_cache_pool * pp = nullptr;
-            {
-                std::lock_guard<std::mutex> lock(st->session->mu);
-                const moe_cache_layer * cl = moe_cache_layer_of(dev, key);
-                const int pi = cl && cl->shape >= 0 ? dev.shapes[cl->shape].pool : -1;
-                har = moe_arena_of(dev, cl);
-                if (har && pi >= 0 && pi < (int) dev.pools.size()) {
-                    pp = dev.pools[pi].get();
-                    for (int j = 0; j < n_cpu; j++) {
-                        const int32_t e = ids[j];
-                        bool seen = false;
-                        for (const auto & x : slot_of) {
-                            seen = seen || x.first == e;
-                        }
-                        if (seen) {
-                            continue;
-                        }
-                        const int a = har->acquire(moe_cache_key{key, e});
-                        if (a >= 0) {
-                            held.push_back(a);
-                            slot_of.push_back({e, a});
-                            har->cpu_hits++;
-                            continue;
-                        }
-                        moe_cache_job jb;
-                        moe_cache_job_sources(*cl, *pp, e, jb);
-                        if (!moe_arena_wanted(dev, har, jb, *pp)) {
-                            continue;
-                        }
-                        const int t = har->take(moe_cache_key{key, e}, pi);
-                        if (t >= 0) {
-                            loads.push_back({t, e, jb});
-                        }
-                    }
-                }
-            }
-            if (!loads.empty()) {
-                std::vector<char> ok(loads.size(), 0);
-                std::vector<std::function<void()>> tasks;
-                for (size_t i = 0; i < loads.size(); i++) {
-                    tasks.push_back([&, i] { ok[i] = moe_arena_load(dev, *har, loads[i].slot, loads[i].job, *pp); });
-                }
-                const int64_t t_read = t_cal > 0 ? ggml_time_us() : 0;
-                dev.arena_readers->run(tasks);
-                if (t_cal > 0) {
-                    t_reads += ggml_time_us() - t_read;
-                }
-                std::lock_guard<std::mutex> lock(st->session->mu);
-                for (size_t i = 0; i < loads.size(); i++) {
-                    if (ok[i]) {
-                        har->commit(loads[i].slot);
-                        const int a = har->acquire(moe_cache_key{key, loads[i].e});
-                        held.push_back(a);
-                        slot_of.push_back({loads[i].e, a});
-                        har->cpu_loads++;
-                    } else {
-                        har->abort(loads[i].slot);
-                        har->load_failures++;
-                    }
-                }
-            }
-            if (!slot_of.empty()) {
-                src.assign((size_t) 3 * n_cpu, nullptr);
-                for (int j = 0; j < n_cpu; j++) {
-                    for (const auto & x : slot_of) {
-                        if (x.first == ids[j]) {
-                            const auto & sl = har->slots[x.second];
-                            src[3 * j + 0] = sl.part[MOE_ROLE_GATE];
-                            src[3 * j + 1] = sl.part[MOE_ROLE_UP];
-                            src[3 * j + 2] = sl.part[MOE_ROLE_DOWN];
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        // without the F32 rows, the generic path of cpu_experts takes them from the q8_0 blocks; a prompt's block (more
-        // than 256 rows, the multi-row kernels' limit) in calls of 256 rows, its rows sorted by expert first
-        const int call_rows = 256;
-        for (int j0 = 0; j0 < n_cpu; j0 += call_rows) {
-            const int n = std::min(call_rows, n_cpu - j0);
-            ggml_moe_cache.cpu_experts(layer->gate_w, layer->up_w, layer->down_w,
-                                       moe_hosted_act_f32() ? act.data() + (size_t) j0 * layer->n_embd : nullptr,
-                                       st->act8.data() + (size_t) j0 * q8_row, ids.data() + j0,
-                                       src.empty() ? nullptr : src.data() + (size_t) 3 * j0, 1, n,
-                                       out.data() + (size_t) j0 * layer->n_embd, st->n_threads);
-        }
-        for (const int a : held) {
-            har->release(a);
-        }
-        g_session_suppressed--;
-        for (int j = 0; j < n_cpu; j++) {
-            memcpy(layer->h_res + (size_t) cpu_rows[j] * layer->n_embd, out.data() + (size_t) j * layer->n_embd,
-                   layer->n_embd * sizeof(float));
-        }
+        moe_hosted_run_cpu_rows(st, layer, seq, n_cpu, t_cal, t_reads);
+    } else {
+        __atomic_store_n(&layer->h_flags[16], seq, __ATOMIC_RELEASE);
     }
-    __atomic_store_n(&layer->h_flags[16], seq, __ATOMIC_RELEASE);
     if (t_cal > 0 && n_cpu > 0) {
         moe_split_calibrate(st, ids.data(), n_cpu, ggml_time_us() - t_cal - t_reads);
     }
@@ -11286,10 +11336,13 @@ static void moe_hosted_serve_one(moe_hosted_state * st, uint32_t seq) {
                         (long long) st->device->pregate_predicted, (long long) st->device->pregate_enqueued,
                         (long long) st->device->pregate_served);
             }
-            GGML_LOG_INFO("moe hosted: %lld experts moved to the GPU\n", (long long) st->split_moved);
-            GGML_LOG_INFO("moe hosted: %lld layers: GPU between layers %.1f us, plan %.1f us, CPU rows %.1f us (%.2f rows)\n",
-                    (long long) st->st_n, st->st_gaps ? (double) st->st_gap / st->st_gaps : 0.0,
-                    (double) st->st_plan / st->st_n, (double) st->st_cpu / st->st_n, (double) st->st_rows / st->st_n);
+            fprintf(stderr, "moe hosted [CUDA%d]: %lld layers, moved=%lld, gap=%.1f us, plan=%.1f us, cpu=%.1f us (%.2f rows), hits=%lld/%lld (%.1f%%)\n",
+                    st->device->physical, (long long) st->st_n, (long long) st->split_moved,
+                    st->st_gaps ? (double) st->st_gap / st->st_gaps : 0.0,
+                    (double) st->st_plan / st->st_n, (double) st->st_cpu / st->st_n, (double) st->st_rows / st->st_n,
+                    (long long) st->device->hits, (long long) (st->device->hits + st->device->misses),
+                    (st->device->hits + st->device->misses) ? 100.0 * st->device->hits / (st->device->hits + st->device->misses) : 0.0);
+            fflush(stderr);
             {
                 std::lock_guard<std::mutex> lock(st->session->mu);
                 moe_cache_log_stats(*st->device);
@@ -11316,10 +11369,7 @@ static bool moe_hosted_server_on() {
         : moe_tp_on();
     return on;
 }
-static std::atomic<uint32_t>   g_hosted_gen{0};
-static std::atomic<int>        g_srv_waiters{0};
-static std::mutex &              g_srv_mu = *new std::mutex();
-static std::condition_variable & g_srv_cv = *new std::condition_variable();
+// (g_hosted_gen/g_srv_* moved above moe_hosted_serve_one)
 
 // The threads that serve a hosted layer only when the graph's own thread is busy (a launch, a driver call) compute a few
 // CPU rows with their own OpenMP team: its workers then spun for 200 ms (KMP_BLOCKTIME) on the cores of the team that
@@ -11332,8 +11382,110 @@ static void moe_hosted_team_passive() {
     }
 }
 
+static bool moe_hosted_stage1_plan(moe_hosted_state * st, uint32_t seq, moe_hosted_batch_item & it) {
+    static const int stats_every = getenv("GGML_CUDA_MOE_HOSTED_STATS") ? atoi(getenv("GGML_CUDA_MOE_HOSTED_STATS")) : 0;
+    it = moe_hosted_batch_item{};
+    it.st = st;
+    it.seq = seq;
+    it.stats_every = stats_every;
+    it.t_arrive = stats_every > 0 ? ggml_time_us() : 0;
+    if (!st->tl_host.empty()) {
+        st->tl_host[(seq % MOE_TL_RING) * 3 + 0] = moe_tl_now_ns();
+    }
+    if (stats_every > 0 && st->t_done > 0 && it.t_arrive - st->t_done < 2000) {
+        st->st_gap += it.t_arrive - st->t_done;
+        st->st_gaps++;
+    }
+    it.pregate_k = moe_pregate_k();
+    if (it.pregate_k > 0) {
+        std::lock_guard<std::mutex> lock(st->session->mu);
+        st->device->pregate_window = false;
+        st->device->pg_cands.clear();
+        st->device->pg_next = 0;
+    }
+    it.slot = __atomic_load_n(&st->h_mail->slot, __ATOMIC_RELAXED);
+    it.n_tokens = (int) __atomic_load_n(&st->h_mail->n_tokens, __ATOMIC_RELAXED);
+    {
+        std::lock_guard<std::mutex> lock(st->mu);
+        it.layer = it.slot < st->layers.size() ? st->layers[it.slot].get() : nullptr;
+    }
+    if (!it.layer) {
+        return false;
+    }
+    moe_hosted_layer * layer = it.layer;
+    std::vector<int32_t> & cpu_rows = st->cpu_rows;
+    cpu_rows.resize(moe_hosted_rows_max);
+    it.rows = layer->n_used * it.n_tokens;
+    layer->last_tokens = it.n_tokens;
+    int n_cpu = moe_hosted_plan(*st, *layer, layer->h_ids, it.rows, layer->h_plan, cpu_rows.data(), &layer->h_flags[0], seq);
+    n_cpu = moe_hosted_tail_skip(*st, *layer, it.rows, cpu_rows.data(), n_cpu);
+    it.t_cal = st->cal_left > 0 && it.n_tokens >= 2 && moe_split_enabled() ? ggml_time_us() : 0;
+    n_cpu = moe_hosted_split(st, layer, it.rows, it.n_tokens, seq, cpu_rows.data(), n_cpu);
+    it.n_cpu = n_cpu;
+    it.t_plan = stats_every > 0 ? ggml_time_us() : 0;
+    if (n_cpu == 0) {
+        // Zero CPU misses: unblock GPU merge immediately before planning peer or running plan_tail!
+        __atomic_store_n(&layer->h_flags[16], seq, __ATOMIC_RELEASE);
+    } else {
+        if (n_cpu > 256) {
+            std::stable_sort(cpu_rows.begin(), cpu_rows.begin() + n_cpu,
+                             [&](int32_t a, int32_t b) { return layer->h_ids[a] < layer->h_ids[b]; });
+        }
+        st->experts.resize(n_cpu);
+        st->act.resize((size_t) n_cpu * layer->n_embd);
+        const size_t q8_row = (size_t) (layer->n_embd / QK8_0) * sizeof(block_q8_0);
+        st->act8.resize((size_t) n_cpu * q8_row);
+        for (int j = 0; j < n_cpu; j++) {
+            const int t = cpu_rows[j] / layer->n_used;
+            st->experts[j] = layer->h_ids[cpu_rows[j]];
+            memcpy(st->act8.data() + (size_t) j * q8_row, (const char *) layer->h_act8 + (size_t) t * q8_row, q8_row);
+            if (moe_hosted_act_f32()) {
+                memcpy(st->act.data() + (size_t) j * layer->n_embd, layer->h_act + (size_t) t * layer->n_embd, layer->n_embd * sizeof(float));
+            }
+        }
+    }
+    return true;
+}
+
+static void moe_hosted_stage3_finish(moe_hosted_batch_item & it) {
+    moe_hosted_state * st = it.st;
+    moe_hosted_layer * layer = it.layer;
+    if (it.t_cal > 0 && it.n_cpu > 0) {
+        moe_split_calibrate(st, st->experts.data(), it.n_cpu, it.t_cpu_us - it.t_reads);
+    }
+    moe_hosted_plan_tail(*st);
+    moe_hosted_admit_deferred(*st, *layer);
+    if (!st->tl_host.empty()) {
+        moe_tl_account(st, it.seq);
+    }
+    if (it.pregate_k > 0) {
+        moe_hosted_pregate(st, it.slot, layer, it.seq);
+    }
+    if (it.stats_every > 0) {
+        st->t_done = ggml_time_us();
+        st->st_plan += it.t_plan - it.t_arrive;
+        st->st_cpu += st->t_done - it.t_plan;
+        st->st_rows += it.n_cpu;
+        if (++st->st_n % it.stats_every == 0) {
+            fprintf(stderr, "moe hosted [CUDA%d]: %lld layers, moved=%lld, gap=%.1f us, plan=%.1f us, cpu=%.1f us (%.2f rows), hits=%lld/%lld (%.1f%%)\n",
+                    st->device->physical, (long long) st->st_n, (long long) st->split_moved,
+                    st->st_gaps ? (double) st->st_gap / st->st_gaps : 0.0,
+                    (double) st->st_plan / st->st_n, (double) st->st_cpu / st->st_n, (double) st->st_rows / st->st_n,
+                    (long long) st->device->hits, (long long) (st->device->hits + st->device->misses),
+                    (st->device->hits + st->device->misses) ? 100.0 * st->device->hits / (st->device->hits + st->device->misses) : 0.0);
+            fflush(stderr);
+            {
+                std::lock_guard<std::mutex> lock(st->session->mu);
+                moe_cache_log_stats(*st->device);
+            }
+        }
+    }
+}
+
 static void moe_hosted_server_loop() {
     constexpr int max_states = 8;
+    const bool batch_plan = moe_tp_par_plan_on();
+    static const int peer_wait_us = getenv("GGML_CUDA_MOE_TP_PEER_WAIT_US") ? atoi(getenv("GGML_CUDA_MOE_TP_PEER_WAIT_US")) : 12;
     for (;;) {
         {
             std::unique_lock<std::mutex> lock(g_srv_mu);
@@ -11356,6 +11508,89 @@ static void moe_hosted_server_loop() {
         }
         while (g_srv_waiters.load(std::memory_order_acquire) > 0 &&
                g_hosted_gen.load(std::memory_order_acquire) == gen) {
+            if (batch_plan && n_st >= 2) {
+                // Zero-extra-thread 2-phase batched TP loop:
+                // Phase 1: Plan ALL ready GPUs (releasing h_flags[0] so both GPUs start resident experts in parallel,
+                //          and releasing h_flags[16] immediately for any GPU with 0 misses).
+                //          If GPU A has CPU misses and GPU B hasn't published yet, wait briefly (<= peer_wait_us)
+                //          so GPU B gets its plan BEFORE we enter OpenMP cpu_experts!
+                moe_hosted_batch_item items[max_states];
+                bool planned[max_states] = {};
+                int n_planned = 0;
+                bool any_cpu = false;
+                for (int k = 0; k < n_st; k++) {
+                    moe_hosted_state * s = sts[k];
+                    if (!serving[k].owns_lock()) {
+                        (void) serving[k].try_lock();
+                    }
+                    if (serving[k].owns_lock()) {
+                        const uint32_t seq = __atomic_load_n(&s->h_mail->seq, __ATOMIC_ACQUIRE);
+                        if (seq != s->last_seq) {
+                            s->last_seq = seq;
+                            if (moe_hosted_stage1_plan(s, seq, items[k])) {
+                                planned[k] = true;
+                                n_planned++;
+                                any_cpu |= (items[k].n_cpu > 0);
+                            }
+                        }
+                    }
+                }
+                if (n_planned == 0) {
+#if defined(__x86_64__)
+                    __builtin_ia32_pause();
+#endif
+                    continue;
+                }
+                // Before entering slow OpenMP CPU work (or plan_tail), check briefly if peer GPU also published!
+                if (n_planned < n_st && (any_cpu || peer_wait_us > 0)) {
+                    const int64_t wait_limit = any_cpu ? peer_wait_us : std::min(peer_wait_us, 4);
+                    if (wait_limit > 0) {
+                        const int64_t t0 = ggml_time_us();
+                        while (n_planned < n_st && ggml_time_us() - t0 < wait_limit) {
+                            for (int k = 0; k < n_st; k++) {
+                                if (planned[k] || !serving[k].owns_lock()) continue;
+                                moe_hosted_state * s = sts[k];
+                                const uint32_t seq = __atomic_load_n(&s->h_mail->seq, __ATOMIC_ACQUIRE);
+                                if (seq != s->last_seq) {
+                                    s->last_seq = seq;
+                                    if (moe_hosted_stage1_plan(s, seq, items[k])) {
+                                        planned[k] = true;
+                                        n_planned++;
+                                        any_cpu |= (items[k].n_cpu > 0);
+                                    }
+                                }
+                            }
+                            if (n_planned < n_st) {
+#if defined(__x86_64__)
+                                __builtin_ia32_pause();
+#endif
+                            }
+                        }
+                    }
+                }
+                // Phase 2: Run OpenMP CPU misses (both GPUs are already crunching resident experts in parallel!)
+                if (any_cpu) {
+                    g_tp_omp_active.store(true, std::memory_order_release);
+                    for (int k = 0; k < n_st; k++) {
+                        if (planned[k] && items[k].n_cpu > 0) {
+                            const int64_t tc0 = items[k].t_cal > 0 ? ggml_time_us() : 0;
+                            moe_hosted_run_cpu_rows(items[k].st, items[k].layer, items[k].seq,
+                                                    items[k].n_cpu, items[k].t_cal, items[k].t_reads);
+                            if (items[k].t_cal > 0) {
+                                items[k].t_cpu_us = ggml_time_us() - tc0;
+                            }
+                        }
+                    }
+                    g_tp_omp_active.store(false, std::memory_order_release);
+                }
+                // Phase 3: Bookkeeping (plan_tail + admit_deferred + stats) AFTER both GPUs have h_flags[16]!
+                for (int k = 0; k < n_st; k++) {
+                    if (planned[k]) {
+                        moe_hosted_stage3_finish(items[k]);
+                    }
+                }
+                continue;
+            }
             bool served = false;
             for (int k = 0; k < n_st; k++) {
                 moe_hosted_state * s = sts[k];
@@ -11365,7 +11600,7 @@ static void moe_hosted_server_loop() {
                     moe_hosted_serve_one(s, seq);
                     served = true;
                 } else if (!serving[k].owns_lock()) {
-                    serving[k].try_lock();
+                    (void) serving[k].try_lock();
                 }
             }
             if (!served) {
@@ -11383,6 +11618,14 @@ bool ggml_cuda_moe_hosted_wait(void * stream_ptr, void * event_ptr, int device) 
     // the rows a launched graph waits for, before anything else (and without a hosted MoE: the wait would never end)
     moe_host_rows_run();
     if (moe_hosted_server_on()) {
+        // Callers (main rank-0 thread & TP rank-1 worker) run ggml-cpu OpenMP ops (PLE GET_ROWS)
+        // before waiting here: make their OpenMP teams passive so their workers do not spin for
+        // 200 ms on the same cores as moe_hosted_server_loop's single hot OpenMP team.
+        static thread_local bool caller_team_passive = false;
+        if (!caller_team_passive) {
+            caller_team_passive = true;
+            moe_hosted_team_passive();
+        }
         {
             std::lock_guard<std::mutex> lock(g_hosted_mu);
             if (g_hosted.empty()) {
@@ -11395,8 +11638,12 @@ bool ggml_cuda_moe_hosted_wait(void * stream_ptr, void * event_ptr, int device) 
             std::lock_guard<std::mutex> lock(g_srv_mu);
             g_srv_waiters.fetch_add(1, std::memory_order_acq_rel);
         }
-        g_srv_cv.notify_one();
+        g_srv_cv.notify_all();
         for (;;) {
+            if (g_tp_omp_active.load(std::memory_order_relaxed)) {
+                std::this_thread::yield();
+                continue;
+            }
             const cudaError_t done = event ? cudaEventQuery(event) : cudaStreamQuery(stream);
             if (done != cudaErrorNotReady) {
                 g_srv_waiters.fetch_sub(1, std::memory_order_acq_rel);
@@ -11417,7 +11664,7 @@ bool ggml_cuda_moe_hosted_wait(void * stream_ptr, void * event_ptr, int device) 
                 return true;
             }
 #if defined(__x86_64__)
-            __builtin_ia32_pause();
+            for (int p = 0; p < 32; ++p) { __builtin_ia32_pause(); }
 #endif
         }
     }
@@ -11722,6 +11969,7 @@ static moe_hosted_state * moe_hosted_state_for(moe_cache_session & session, moe_
         }
     }
     st->server = std::thread(moe_hosted_server, st.get());
+    // (2-phase batched planning runs inside moe_hosted_server_loop with zero extra threads)
     entry = std::move(st);
     return entry.get();
 }
@@ -11768,6 +12016,9 @@ static void moe_hosted_shutdown(moe_cache_session * session) {
             } else {
                 ++it;
             }
+        }
+        if (!states.empty()) {
+            g_hosted_gen.fetch_add(1, std::memory_order_release);
         }
     }
     for (auto & st : states) {
