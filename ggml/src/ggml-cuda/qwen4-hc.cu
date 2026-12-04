@@ -628,18 +628,15 @@ static __global__ void qwen4_hc_k1_k2_dp4a(const qwen4_hc_k1_args a1, const qwen
     const int n_k1 = a1.hc * T;
     if ((int) blockIdx.x < n_k1) {
         qwen4_hc_combine_norm_body(a1, blockIdx.x % a1.hc, blockIdx.x / a1.hc);
-#if defined(GGML_USE_HIP)
-        __syncthreads();
-        if (threadIdx.x == 0) {
-            __hip_atomic_fetch_add(&g_qwen4_hc_k12[0], 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
-        }
-#else
         ggml_cuda_fence_release_device();
         __syncthreads();
         if (threadIdx.x == 0) {
+#if defined(GGML_USE_HIP)
+            __hip_atomic_fetch_add(&g_qwen4_hc_k12[0], 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+#else
             atomicAdd(&g_qwen4_hc_k12[0], 1u);
-        }
 #endif
+        }
     } else {
         if (threadIdx.x == 0) {
 #if defined(GGML_USE_HIP)
@@ -653,9 +650,7 @@ static __global__ void qwen4_hc_k1_k2_dp4a(const qwen4_hc_k1_args a1, const qwen
 #endif
         }
         __syncthreads();
-#if !defined(GGML_USE_HIP)
         ggml_cuda_fence_acquire_device();
-#endif
         __shared__ float partial[QWEN4_HC_K12_DP4A_ROWS][QWEN4_HC_K2_DP4A_WARPS][T];
         const int g   = threadIdx.x / (QWEN4_HC_K2_DP4A_WARPS * WARP_SIZE);
         const int row = ((int) blockIdx.x - n_k1) * QWEN4_HC_K12_DP4A_ROWS + g;

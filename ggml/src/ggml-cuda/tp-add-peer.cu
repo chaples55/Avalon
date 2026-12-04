@@ -747,6 +747,7 @@ template <bool use_fp16, bool record_time, int MAX_CHUNK>
 static __global__ void tp_exchange_spin_1blk_kernel(
         const float * __restrict__ self,
         float       * __restrict__ dst,
+        uint32_t    * seq,
         void        * pay_raw,
         tp_hdr      * hdr,
         const int n_embd,
@@ -764,29 +765,30 @@ static __global__ void tp_exchange_spin_1blk_kernel(
         }
     }
 
-    uint32_t * my_seq_p   = (self_idx == 0) ? &hdr->single_seq0 : &hdr->single_seq1;
-    uint32_t * peer_seq_p = (self_idx == 0) ? &hdr->single_seq1 : &hdr->single_seq0;
-
-    __shared__ uint32_t s_mine;
+    __shared__ uint32_t s_mine[32];
     __shared__ int      s_ok;
+    if (tid < n_tokens) {
+        s_mine[tid] = ((volatile uint32_t *) seq)[self_idx * n_max + tid] + 1;
+    }
     if (tid == 0) {
-        s_mine = (*(volatile uint32_t *) my_seq_p) + 1;
-        s_ok   = 1;
+        s_ok = 1;
     }
     __syncthreads();
-    const uint32_t mine   = s_mine;
-    const int      parity = (int) (mine & 1u);
 
     float4 reg_a[MAX_CHUNK];
     float4 reg_b[MAX_CHUNK];
 
     if constexpr (use_fp16) {
-        half * my_pay = (half *) pay_raw + ((size_t) (self_idx * 2 + parity) * n_max) * n_embd;
-        const int n8 = n_tot >> 3;
+        const int n8_row = n_embd >> 3;
+        const int n8     = n_tot >> 3;
 #pragma unroll
         for (int k = 0; k < MAX_CHUNK; ++k) {
             const int j = tid + k * 1024;
             if (j < n8) {
+                const int row    = j / n8_row;
+                const int col    = j - row * n8_row;
+                const int parity = (int) (s_mine[row] & 1u);
+                half * my_pay_row = (half *) pay_raw + ((size_t) (self_idx * 2 + parity) * n_max + row) * n_embd;
                 const float4 a = ((const float4 *) self)[j * 2 + 0];
                 const float4 b = ((const float4 *) self)[j * 2 + 1];
                 reg_a[k] = a;
@@ -800,54 +802,63 @@ static __global__ void tp_exchange_spin_1blk_kernel(
                 pack.y = *(uint32_t *) &h1;
                 pack.z = *(uint32_t *) &h2;
                 pack.w = *(uint32_t *) &h3;
-                ((uint4 *) my_pay)[j] = pack;
+                ((uint4 *) my_pay_row)[col] = pack;
             }
         }
     } else {
-        float * my_pay = (float *) pay_raw + ((size_t) (self_idx * 2 + parity) * n_max) * n_embd;
-        const int n4 = n_tot >> 2;
+        const int n4_row = n_embd >> 2;
+        const int n4     = n_tot >> 2;
 #pragma unroll
         for (int k = 0; k < MAX_CHUNK; ++k) {
             const int j = tid + k * 1024;
             if (j < n4) {
+                const int row    = j / n4_row;
+                const int col    = j - row * n4_row;
+                const int parity = (int) (s_mine[row] & 1u);
+                float * my_pay_row = (float *) pay_raw + ((size_t) (self_idx * 2 + parity) * n_max + row) * n_embd;
                 const float4 a = ((const float4 *) self)[j];
                 reg_a[k] = a;
-                ((float4 *) my_pay)[j] = a;
+                ((float4 *) my_pay_row)[col] = a;
             }
         }
     }
+    __threadfence_system();
     __syncthreads();
 
-    if (tid == 0) {
-        __threadfence_system();
+    if (tid < n_tokens) {
+        const uint32_t mine_r = s_mine[tid];
+        uint32_t * my_seq_r   = &seq[self_idx * n_max + tid];
+        uint32_t * peer_seq_r = &seq[(1 - self_idx) * n_max + tid];
 #if defined(GGML_USE_HIP)
-        __hip_atomic_store(my_seq_p, mine, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        __hip_atomic_store(my_seq_r, mine_r, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
 #else
-        *(volatile uint32_t *) my_seq_p = mine;
+        *(volatile uint32_t *) my_seq_r = mine_r;
         __threadfence_system();
 #endif
         if constexpr (record_time) {
-            t_after_write = tp_gpu_clock();
+            if (tid == 0) {
+                t_after_write = tp_gpu_clock();
+            }
         }
         const uint64_t t0 = tp_gpu_clock();
         uint32_t iters = 0;
         while (true) {
 #if defined(GGML_USE_HIP)
-            const uint32_t peer = __hip_atomic_load(peer_seq_p, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+            const uint32_t peer = __hip_atomic_load(peer_seq_r, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
 #else
-            const uint32_t peer = *(volatile uint32_t *) peer_seq_p;
+            const uint32_t peer = *(volatile uint32_t *) peer_seq_r;
 #endif
-            if ((int32_t) (peer - mine) >= 0) {
+            if ((int32_t) (peer - mine_r) >= 0) {
                 break;
             }
             if ((++iters & 15u) == 0u) {
                 const uint64_t now_t = tp_gpu_clock();
                 if (now_t > t0 && (now_t - t0) > wait_ticks) {
-                    s_ok = 0;
+                    atomicExch(&s_ok, 0);
                     if (atomicCAS(&hdr->err, 0u, 1u) == 0u) {
                         hdr->rank = self_idx;
-                        hdr->row  = 0;
-                        hdr->mine = mine;
+                        hdr->row  = tid;
+                        hdr->mine = mine_r;
                         hdr->peer = peer;
                         __threadfence_system();
                     }
@@ -858,16 +869,18 @@ static __global__ void tp_exchange_spin_1blk_kernel(
             __builtin_amdgcn_s_sleep(1);
 #endif
         }
-        if constexpr (record_time) {
+    }
+    __syncthreads();
+    if constexpr (record_time) {
+        if (tid == 0) {
             t_after_spin = tp_gpu_clock();
         }
     }
-    __syncthreads();
 
     const int ok = s_ok;
     if constexpr (use_fp16) {
-        const half * peer_pay = (const half *) pay_raw + ((size_t) ((1 - self_idx) * 2 + parity) * n_max) * n_embd;
-        const int n8 = n_tot >> 3;
+        const int n8_row = n_embd >> 3;
+        const int n8     = n_tot >> 3;
 #pragma unroll
         for (int k = 0; k < MAX_CHUNK; ++k) {
             const int j = tid + k * 1024;
@@ -875,11 +888,15 @@ static __global__ void tp_exchange_spin_1blk_kernel(
                 float4 a = reg_a[k];
                 float4 b = reg_b[k];
                 if (ok) {
+                    const int row    = j / n8_row;
+                    const int col    = j - row * n8_row;
+                    const int parity = (int) (s_mine[row] & 1u);
+                    const half * peer_pay_row = (const half *) pay_raw + ((size_t) ((1 - self_idx) * 2 + parity) * n_max + row) * n_embd;
 #if defined(GGML_USE_HIP)
-                    const tp_u32x4 v = __builtin_nontemporal_load(((const tp_u32x4 *) peer_pay) + j);
+                    const tp_u32x4 v = __builtin_nontemporal_load(((const tp_u32x4 *) peer_pay_row) + col);
                     uint4 pack = {v[0], v[1], v[2], v[3]};
 #else
-                    const uint4 pack = ((const uint4 *) peer_pay)[j];
+                    const uint4 pack = ((const uint4 *) peer_pay_row)[col];
 #endif
                     half2 h0, h1, h2, h3;
                     *(uint32_t *) &h0 = pack.x;
@@ -898,19 +915,23 @@ static __global__ void tp_exchange_spin_1blk_kernel(
             }
         }
     } else {
-        const float * peer_pay = (const float *) pay_raw + ((size_t) ((1 - self_idx) * 2 + parity) * n_max) * n_embd;
-        const int n4 = n_tot >> 2;
+        const int n4_row = n_embd >> 2;
+        const int n4     = n_tot >> 2;
 #pragma unroll
         for (int k = 0; k < MAX_CHUNK; ++k) {
             const int j = tid + k * 1024;
             if (j < n4) {
                 float4 a = reg_a[k];
                 if (ok) {
+                    const int row    = j / n4_row;
+                    const int col    = j - row * n4_row;
+                    const int parity = (int) (s_mine[row] & 1u);
+                    const float * peer_pay_row = (const float *) pay_raw + ((size_t) ((1 - self_idx) * 2 + parity) * n_max + row) * n_embd;
 #if defined(GGML_USE_HIP)
-                    const tp_f32x4 p = __builtin_nontemporal_load(((const tp_f32x4 *) peer_pay) + j);
+                    const tp_f32x4 p = __builtin_nontemporal_load(((const tp_f32x4 *) peer_pay_row) + col);
                     a.x += p[0]; a.y += p[1]; a.z += p[2]; a.w += p[3];
 #else
-                    const float4 p = ((const float4 *) peer_pay)[j];
+                    const float4 p = ((const float4 *) peer_pay_row)[col];
                     a.x += p.x; a.y += p.y; a.z += p.z; a.w += p.w;
 #endif
                 }
@@ -991,18 +1012,18 @@ void ggml_cuda_op_tp_add_peer(ggml_backend_cuda_context & ctx, ggml_tensor * dst
                 if (use_fp16) {
                     if (time_on) {
                         tp_exchange_spin_1blk_kernel<true, true, MC><<<1, 1024, 0, ctx.stream()>>>(
-                            self_d, dst_d, pay, hdr, n_embd, n_tokens, (int) g_tp_n_max, self_idx, wait_ticks);
+                            self_d, dst_d, seq, pay, hdr, n_embd, n_tokens, (int) g_tp_n_max, self_idx, wait_ticks);
                     } else {
                         tp_exchange_spin_1blk_kernel<true, false, MC><<<1, 1024, 0, ctx.stream()>>>(
-                            self_d, dst_d, pay, hdr, n_embd, n_tokens, (int) g_tp_n_max, self_idx, wait_ticks);
+                            self_d, dst_d, seq, pay, hdr, n_embd, n_tokens, (int) g_tp_n_max, self_idx, wait_ticks);
                     }
                 } else {
                     if (time_on) {
                         tp_exchange_spin_1blk_kernel<false, true, MC><<<1, 1024, 0, ctx.stream()>>>(
-                            self_d, dst_d, pay, hdr, n_embd, n_tokens, (int) g_tp_n_max, self_idx, wait_ticks);
+                            self_d, dst_d, seq, pay, hdr, n_embd, n_tokens, (int) g_tp_n_max, self_idx, wait_ticks);
                     } else {
                         tp_exchange_spin_1blk_kernel<false, false, MC><<<1, 1024, 0, ctx.stream()>>>(
-                            self_d, dst_d, pay, hdr, n_embd, n_tokens, (int) g_tp_n_max, self_idx, wait_ticks);
+                            self_d, dst_d, seq, pay, hdr, n_embd, n_tokens, (int) g_tp_n_max, self_idx, wait_ticks);
                     }
                 }
             };
