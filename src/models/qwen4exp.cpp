@@ -648,8 +648,10 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
     }
 
     ggml_tensor * inp_pos     = build_inp_pos();
+    const bool tp_rank1_vsplit = llama_tp_get_rank() == 1 &&
+        model.output != nullptr && model.output->ne[1] * 2 == (int64_t) model.vocab.n_tokens();
     const bool need_out_ids = stage_last &&
-        !(llama_tp_get_rank() == 1 && cparams.embeddings_nextn && !cparams.embeddings_nextn_masked);
+        !(llama_tp_get_rank() == 1 && !tp_rank1_vsplit && cparams.embeddings_nextn && !cparams.embeddings_nextn_masked);
     ggml_tensor * inp_out_ids = need_out_ids ? build_inp_out_ids() : nullptr;
 
     ggml_tensor * res_hc = nullptr;
@@ -788,9 +790,25 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
         return;
     }
 
-    // TP rank 1: rank 0 owns the head, logits, samplers, and MTP draft
+    // TP rank 1: rank 0 owns the head, logits, samplers, and MTP draft,
+    // except when vocab-split is active (rank 1 computes the upper half of logits).
     if (llama_tp_get_rank() == 1) {
-        ggml_build_forward_expand(gf, res_hc);
+        if (!tp_rank1_vsplit || n_outputs <= 0) {
+            ggml_build_forward_expand(gf, res_hc);
+            return;
+        }
+        if (crop_after_nextn(inp_out_ids)) {
+            res_hc = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);
+            res_hc = ggml_get_rows(ctx0, res_hc, inp_out_ids);
+            res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, res_hc->ne[1]);
+        }
+        ggml_tensor * cur = build_hc_mix(res_hc,
+                model.hc_head_norm, model.hc_head_down, model.hc_head_up,
+                nullptr, nullptr, -1);
+        cur = build_lora_mm(model.output, cur, model.output_s);
+        cb(cur, "result_output", -1);
+        res->t_logits = cur;
+        ggml_build_forward_expand(gf, cur);
         return;
     }
 

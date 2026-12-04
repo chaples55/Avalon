@@ -3266,6 +3266,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                                 auto * tl1 = res1->get_logits();
                                 if (tl1 && tl1->ne[0] * 2 == lvoc) {
                                     const int64_t half_v = tl1->ne[0];
+                                    static bool logged_vsplit = false;
+                                    if (!logged_vsplit) {
+                                        fprintf(stderr, "tp: rank 1 vocab-split logits active (%lld floats/row)\n", (long long) half_v);
+                                        logged_vsplit = true;
+                                    }
                                     ggml_backend_t b1 = ggml_backend_sched_get_tensor_backend(tp_rank1->sched.get(), tl1);
                                     GGML_ASSERT(b1 != nullptr);
                                     for (int32_t r = 0; r < lnout; ++r) {
@@ -3273,6 +3278,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                                             ldst + (int64_t) r * lvoc + half_v,
                                             (size_t) r * half_v * sizeof(float),
                                             (size_t) half_v * sizeof(float));
+                                    }
+                                } else {
+                                    static bool logged_vsplit_miss = false;
+                                    if (!logged_vsplit_miss) {
+                                        fprintf(stderr, "tp: WARNING rank 1 vocab-split logits inactive (tl1=%p ne0=%lld lvoc=%lld)\n",
+                                                (const void *) tl1, tl1 ? (long long) tl1->ne[0] : -1LL, (long long) lvoc);
+                                        logged_vsplit_miss = true;
                                     }
                                 }
                             }

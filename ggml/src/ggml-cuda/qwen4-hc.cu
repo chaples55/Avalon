@@ -480,8 +480,8 @@ static __global__ void qwen4_hc_down_inject_f16(
     qwen4_hc_down_inject_body<T, WT>({ wa, wb, xh, nullptr, out_a, out_b, n_in, n_a, n_b, s, b }, blockIdx.x, threadIdx.x, partial);
 }
 
-// Coalesced Q8_0 x Q8_1 DP4A K2 body: 8 warps/row (256 threads/row = 4 rows per 1024-thread block in K1+K2, 81 blocks on 84 CUs)
-static constexpr int QWEN4_HC_K2_DP4A_WARPS = 8;
+// Coalesced Q8_0 x Q8_1 DP4A K2 body: 4 warps/row (128 threads/row = 8 rows per 1024-thread block in K1+K2, 41 blocks <= 73 < 84 CUs)
+static constexpr int QWEN4_HC_K2_DP4A_WARPS = 4;
 static constexpr int QWEN4_HC_K12_DP4A_ROWS = QWEN4_HC_K1_THREADS / (QWEN4_HC_K2_DP4A_WARPS * WARP_SIZE);
 
 template <int T>
@@ -628,29 +628,51 @@ static __global__ void qwen4_hc_k1_k2_dp4a(const qwen4_hc_k1_args a1, const qwen
     const int n_k1 = a1.hc * T;
     if ((int) blockIdx.x < n_k1) {
         qwen4_hc_combine_norm_body(a1, blockIdx.x % a1.hc, blockIdx.x / a1.hc);
+#if defined(GGML_USE_HIP)
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            __hip_atomic_fetch_add(&g_qwen4_hc_k12[0], 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+        }
+#else
         ggml_cuda_fence_release_device();
         __syncthreads();
         if (threadIdx.x == 0) {
             atomicAdd(&g_qwen4_hc_k12[0], 1u);
         }
+#endif
     } else {
         if (threadIdx.x == 0) {
+#if defined(GGML_USE_HIP)
+            while (__hip_atomic_load(&g_qwen4_hc_k12[0], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < (unsigned) n_k1) {
+                ggml_cuda_poll_pause();
+            }
+#else
             while (ggml_cuda_load_relaxed_device(&g_qwen4_hc_k12[0]) < (unsigned) n_k1) {
                 ggml_cuda_poll_pause();
             }
+#endif
         }
         __syncthreads();
+#if !defined(GGML_USE_HIP)
         ggml_cuda_fence_acquire_device();
+#endif
         __shared__ float partial[QWEN4_HC_K12_DP4A_ROWS][QWEN4_HC_K2_DP4A_WARPS][T];
         const int g   = threadIdx.x / (QWEN4_HC_K2_DP4A_WARPS * WARP_SIZE);
         const int row = ((int) blockIdx.x - n_k1) * QWEN4_HC_K12_DP4A_ROWS + g;
         qwen4_hc_down_inject_dp4a_body<T>(a2, row, threadIdx.x % (QWEN4_HC_K2_DP4A_WARPS * WARP_SIZE), partial[g], row < a2.n_a + a2.n_b);
     }
+#if defined(GGML_USE_HIP)
+    if (threadIdx.x == 0 && __hip_atomic_fetch_add(&g_qwen4_hc_k12[64], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) == gridDim.x - 1) {
+        __hip_atomic_store(&g_qwen4_hc_k12[0], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        __hip_atomic_store(&g_qwen4_hc_k12[64], 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+    }
+#else
     if (threadIdx.x == 0 && atomicAdd(&g_qwen4_hc_k12[64], 1u) == gridDim.x - 1) {
         g_qwen4_hc_k12[0]  = 0;
         g_qwen4_hc_k12[64] = 0;
         __threadfence();
     }
+#endif
 }
 
 template <int T>
@@ -662,7 +684,13 @@ static void qwen4_hc_k1_k2_dp4a_launch(const qwen4_hc_k1_args & a1, const qwen4_
         }
     }
     const int k2_blocks = (a2.n_a + a2.n_b + QWEN4_HC_K12_DP4A_ROWS - 1) / QWEN4_HC_K12_DP4A_ROWS;
-    qwen4_hc_k1_k2_dp4a<T><<<a1.hc * T + k2_blocks, QWEN4_HC_K1_THREADS, 0, stream>>>(a1, a2);
+    if (a1.hc * T + k2_blocks > 76) {
+        qwen4_hc_combine_norm_f32<<<dim3(a1.hc, T), QWEN4_HC_K1_THREADS, 0, stream>>>(a1);
+        qwen4_hc_down_inject_dp4a<T><<<a2.n_a + a2.n_b, QWEN4_HC_K2_DP4A_WARPS * WARP_SIZE, 0, stream>>>(
+            a2.wa, a2.wb, a2.xq8, a2.out_a, a2.out_b, a2.n_in, a2.n_a, a2.n_b, a2.s, a2.b);
+    } else {
+        qwen4_hc_k1_k2_dp4a<T><<<a1.hc * T + k2_blocks, QWEN4_HC_K1_THREADS, 0, stream>>>(a1, a2);
+    }
 }
 
 template <int T, ggml_type WT>
