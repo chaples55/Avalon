@@ -1721,6 +1721,14 @@ static __global__ void mul_mat_vec_q_moe_grouped_ks(
             if (side) {
                 __syncthreads();
                 if (threadIdx.x == 0 && threadIdx.y == 0) {
+#if defined(GGML_USE_HIP)
+                    uint32_t * s = const_cast<uint32_t *>(side);
+                    if (__hip_atomic_fetch_add(s + 4, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1 == gridDim.x * gridDim.y) {
+                        __hip_atomic_store(s + 4, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                        const uint32_t taken = __hip_atomic_load(s + 2, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+                        __hip_atomic_store(s + 1, taken, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+                    }
+#else
                     __threadfence();
                     if (atomicAdd((uint32_t *) side + 4, 1u) + 1 == gridDim.x*gridDim.y) {
                         side[4] = 0;
@@ -1728,6 +1736,7 @@ static __global__ void mul_mat_vec_q_moe_grouped_ks(
                         side[1] = side[2];   // the publication k_side_wait took
                         __threadfence();
                     }
+#endif
                 }
             }
         }

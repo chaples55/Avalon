@@ -29,6 +29,7 @@
 #include <unordered_map>
 extern "C" void llama_tp_set_rank(int r);
 extern "C" void llama_tp_check(void);
+extern "C" bool llama_tp_vocab_split_on(void);
 
 
 static bool g_tp_child_built = false;   // recursion guard: the rank-1 child ctx must not build i
@@ -3253,10 +3254,28 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                             }
                             const llama_ubatch ub = *tp_ub;
                             llama_memory_context_i * m1 = tp_m1_worker;
+                            float * ldst   = tp_logits_dst;
+                            int64_t lvoc   = tp_logits_vocab;
+                            int32_t lnout  = tp_logits_nout;
                             tp_have = false;
                             lk.unlock();
                             ggml_status st1 = GGML_STATUS_SUCCESS;
-                            const bool ok = tp_rank1->process_ubatch(ub, ctx_type_to_graph_type(cparams.ctx_type), m1, st1);
+                            const auto * res1 = tp_rank1->process_ubatch(ub, ctx_type_to_graph_type(cparams.ctx_type), m1, st1);
+                            const bool ok = (res1 != nullptr);
+                            if (ok && ldst && lnout > 0) {
+                                auto * tl1 = res1->get_logits();
+                                if (tl1 && tl1->ne[0] * 2 == lvoc) {
+                                    const int64_t half_v = tl1->ne[0];
+                                    ggml_backend_t b1 = ggml_backend_sched_get_tensor_backend(tp_rank1->sched.get(), tl1);
+                                    GGML_ASSERT(b1 != nullptr);
+                                    for (int32_t r = 0; r < lnout; ++r) {
+                                        ggml_backend_tensor_get_async(b1, tl1,
+                                            ldst + (int64_t) r * lvoc + half_v,
+                                            (size_t) r * half_v * sizeof(float),
+                                            (size_t) half_v * sizeof(float));
+                                    }
+                                }
+                            }
                             lk.lock();
                             tp_ok       = ok;
                             tp_finished = true;
@@ -3268,13 +3287,22 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                     llama_tp_slots_reset();
                     tp_first = false;
                 }
+                if (!sampling.samplers.empty() && model.output && model.output->ne[1] != n_vocab) {
+                    LLAMA_LOG_ERROR("%s: LLAMA_TP_VOCAB_SPLIT=0 is required when backend sampling is enabled (output ne[1]=%" PRId64 ", n_vocab=%" PRId64 ")\n",
+                                    __func__, model.output->ne[1], (int64_t) n_vocab);
+                    throw std::runtime_error("LLAMA_TP_VOCAB_SPLIT=0 is required when backend sampling is enabled");
+                }
+                const bool tp_vsplit = llama_tp_vocab_split_on() && logits.data && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers);
                 {
                     std::lock_guard<std::mutex> lk(tp_mtx);
-                    tp_ub         = &ubatch;
-                    tp_m1_worker  = tp_mctx1.get();
+                    tp_ub           = &ubatch;
+                    tp_m1_worker    = tp_mctx1.get();
                     // rank 1 never runs decode(), which sets n_outputs: without it rank 1 crops the last layer to zero
                     // rows and skips that layer's FFN exchange, which rank 0 then waits for
                     tp_rank1->n_outputs = n_outputs;
+                    tp_logits_dst   = tp_vsplit ? (logits.data + (int64_t) n_outputs_prev * n_vocab) : nullptr;
+                    tp_logits_vocab = n_vocab;
+                    tp_logits_nout  = tp_vsplit ? n_outputs : 0;
                     static const bool trace = getenv("LLAMA_TP_TRACE") && atoi(getenv("LLAMA_TP_TRACE")) != 0;
                     if (trace) {
                         fprintf(stderr, "tp trace: ubatch of %u tokens, %d outputs\n", ubatch.n_tokens, n_outputs);
@@ -3364,7 +3392,17 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             if (n_outputs) {
                 GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
-                ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+                if (tp_rank1 && t_logits->ne[0] * 2 == n_vocab) {
+                    const int64_t half_v = t_logits->ne[0];
+                    for (int32_t r = 0; r < n_outputs; ++r) {
+                        ggml_backend_tensor_get_async(backend_res, t_logits,
+                            logits_out + (int64_t) r * n_vocab,
+                            (size_t) r * half_v * sizeof(float),
+                            (size_t) half_v * sizeof(float));
+                    }
+                } else {
+                    ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+                }
             }
         }
 

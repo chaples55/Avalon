@@ -1973,7 +1973,11 @@ static void * ggml_cuda_host_malloc(size_t size) {
     }
 
     void * ptr = nullptr;
+#if defined(GGML_USE_HIP)
+    hipError_t err = hipHostMalloc(&ptr, size, hipHostMallocMapped | hipHostMallocPortable);
+#else
     cudaError_t err = cudaMallocHost((void **) &ptr, size);
+#endif
     if (err != cudaSuccess) {
         // clear the error
         (void)cudaGetLastError();
@@ -3793,6 +3797,14 @@ static void ggml_backend_cuda_free(ggml_backend_t backend) {
 // (GPU_FORCE_BLIT_COPY_SIZE).
 static constexpr size_t ggml_cuda_host_copy_kernel_min = 16 << 10;
 static constexpr int    ggml_cuda_host_copy_kernel_blocks = 16;
+static inline int ggml_cuda_host_copy_blocks() {
+    static const int b = [] {
+        const char * e = getenv("GGML_CUDA_HOST_COPY_BLOCKS");
+        int v = e ? atoi(e) : 64;
+        return v < 16 ? 16 : (v > 128 ? 128 : v);
+    }();
+    return b;
+}
 static __global__ void k_ggml_cuda_host_copy(const char * __restrict__ src, char * __restrict__ dst, size_t n) {
     const size_t stride = (size_t) gridDim.x * blockDim.x;
     const size_t t = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -3828,7 +3840,7 @@ static bool ggml_cuda_host_copy_by_kernel(void * dst, const void * src, size_t s
     if (!dev) {
         return false;
     }
-    k_ggml_cuda_host_copy<<<ggml_cuda_host_copy_kernel_blocks, 256, 0, stream>>>(
+    k_ggml_cuda_host_copy<<<ggml_cuda_host_copy_blocks(), 256, 0, stream>>>(
         to_host ? (const char *) src : (const char *) dev, to_host ? (char *) dev : (char *) dst, size);
     CUDA_CHECK(cudaGetLastError());
     return true;
@@ -3857,10 +3869,10 @@ static bool ggml_cuda_host_copy_rows_by_kernel(char * dst, size_t dpitch, const 
     }
     const bool flat = height <= 1 || (dpitch == width && spitch == width);
     if (flat) {
-        k_ggml_cuda_host_copy<<<ggml_cuda_host_copy_kernel_blocks, 256, 0, stream>>>(
+        k_ggml_cuda_host_copy<<<ggml_cuda_host_copy_blocks(), 256, 0, stream>>>(
             (const char *) dev, dst, width * height);
     } else {
-        k_ggml_cuda_host_copy_rows<<<ggml_cuda_host_copy_kernel_blocks, 256, 0, stream>>>(
+        k_ggml_cuda_host_copy_rows<<<ggml_cuda_host_copy_blocks(), 256, 0, stream>>>(
             (const char *) dev, dst, width, spitch, dpitch, height);
     }
     CUDA_CHECK(cudaGetLastError());
@@ -4183,6 +4195,7 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
+    ggml_cuda_set_device(cuda_ctx->device);
 #if defined(GGML_USE_HIP)
     if (cuda_ctx->split_wait_queued &&
         ggml_cuda_host_copy_by_kernel(data, (const char *) tensor->data + offset, size, true, cuda_ctx->stream())) {

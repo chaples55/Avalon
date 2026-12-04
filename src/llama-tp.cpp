@@ -65,6 +65,16 @@ extern "C" bool llama_tp_expert_split_on(void) {
     }();
     return on && g_tp_rank0_host_experts.load(std::memory_order_relaxed);
 }
+extern "C" bool llama_tp_vocab_split_on(void) {
+    static const bool on = [] {
+        const char * tp = getenv("LLAMA_TP");
+        if (!tp || atoi(tp) == 0) return false;
+        const char * vs = getenv("LLAMA_TP_VOCAB_SPLIT");
+        if (vs && atoi(vs) == 0) return false;
+        return true;
+    }();
+    return on;
+}
 
 namespace {
 
@@ -406,6 +416,33 @@ bool llama_tp_post_load(llama_model_base & model, llama_model_loader & ml,
         if (n_shared > 0) {
             fprintf(stderr, "tp: rank %d %s %zu host-backed expert tensors\n",
                     rank, rank == 0 ? "published" : "shared", n_shared);
+        }
+    }
+
+    if (llama_tp_vocab_split_on()) {
+        ggml_tensor * t_out  = nullptr;
+        ggml_tensor * t_embd = nullptr;
+        for (const auto & kv : tmap) {
+            if (kv.first == "output.weight") {
+                t_out = kv.second;
+            } else if (kv.first == "token_embd.weight") {
+                t_embd = kv.second;
+            }
+        }
+        if (t_out != nullptr && t_out != t_embd && t_out->ne[1] >= 1024 && (t_out->ne[1] % nranks == 0)) {
+            const auto wit_out = ml.weights_map.find("output.weight");
+            if (wit_out != ml.weights_map.end()) {
+                const int64_t half_v = t_out->ne[1] / nranks;
+                std::vector<Range> ranges = { { rank * half_v, half_v } };
+                ggml_backend_dev_t fallback_dev = model.devices.empty() ? nullptr : model.devices[0].dev;
+                apply_rows("output.weight", t_out, wit_out->second, ml, ranges, fallback_dev, err);
+                if (!err.empty()) {
+                    return false;
+                }
+                fprintf(stderr, "tp: rank %d sliced output.weight rows [%lld, %lld) (%lld/%lld)\n",
+                        rank, (long long)(rank * half_v), (long long)((rank + 1) * half_v),
+                        (long long) half_v, (long long)(half_v * nranks));
+            }
         }
     }
 

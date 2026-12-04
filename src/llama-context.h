@@ -356,6 +356,9 @@ private:
     bool                     tp_first = true;
     const llama_ubatch *     tp_ub    = nullptr;
     llama_memory_context_i * tp_m1_worker = nullptr;
+    float *                  tp_logits_dst   = nullptr;
+    int64_t                  tp_logits_vocab = 0;
+    int32_t                  tp_logits_nout  = 0;
     ggml_context_ptr        stage_ctx;
     ggml_backend_buffer_ptr stage_buf_out[2];
     ggml_backend_buffer_ptr stage_buf_in[2];

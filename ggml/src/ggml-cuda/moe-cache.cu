@@ -8825,7 +8825,11 @@ static __global__ void k_moe_hosted_enter(const float * act, float * h_act, bloc
                                           const float * w_src, float * h_w, uint32_t * side,
                                           block_q8_1 * d_act8, int64_t n_embd, int64_t padded_embd, bool host_list) {
     if (side && !d_act8 && blockIdx.x == 0 && threadIdx.x == 0) {
+#if defined(GGML_USE_HIP)
+        __hip_atomic_fetch_add(side, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+#else
         atomicAdd(side, 1u);   // SHEXP_STREAM: stream 1 may start the nodes after this block (its activations are ready)
+#endif
     }
     // this layer's publication number (d_seq[0] moves at the publication, after block 0 has read the router's rows): the
     // tag of the router's rows
@@ -8906,12 +8910,19 @@ static __global__ void k_moe_hosted_enter(const float * act, float * h_act, bloc
             // the last of the copying blocks: stream 1 may start (its products read d_act8); side[3] counts the blocks
             __syncthreads();
             if (threadIdx.x == 0) {
+#if defined(GGML_USE_HIP)
+                if (__hip_atomic_fetch_add(side + 3, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1 == (uint32_t) n_copy) {
+                    __hip_atomic_store(side + 3, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                    __hip_atomic_fetch_add(side, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+                }
+#else
                 __threadfence();
                 if (atomicAdd(side + 3, 1u) + 1 == (uint32_t) n_copy) {
                     side[3] = 0;   // for the next layer (stream-ordered)
                     __threadfence();
                     atomicAdd(side, 1u);
                 }
+#endif
             }
         }
     }
@@ -9367,6 +9378,16 @@ static __global__ void k_split_card_psum(const uint64_t * d_plan, const uint64_t
 }
 
 static __global__ void k_side_wait(volatile uint32_t * side, int naps) {   // SHEXP_STREAM, stream 1: this layer's publication
+#if defined(GGML_USE_HIP)
+    uint32_t * s = const_cast<uint32_t *>(side);
+    const uint32_t target = __hip_atomic_load(s + 2, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1;
+    while ((int32_t) (__hip_atomic_load(s + 0, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) - target) < 0) {
+        for (int k = 0; k < naps; k++) {
+            moe_hosted_pause();
+        }
+    }
+    __hip_atomic_store(s + 2, target, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+#else
     const uint32_t target = side[2] + 1;
     while ((int32_t) (side[0] - target) < 0) {
         for (int k = 0; k < naps; k++) {
@@ -9375,11 +9396,18 @@ static __global__ void k_side_wait(volatile uint32_t * side, int naps) {   // SH
     }
     side[2] = target;
     __threadfence();
+#endif
 }
 static __global__ void k_side_done(volatile uint32_t * side) {   // SHEXP_STREAM, stream 1: its nodes for the layer are done
+#if defined(GGML_USE_HIP)
+    uint32_t * s = const_cast<uint32_t *>(side);
+    const uint32_t taken = __hip_atomic_load(s + 2, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+    __hip_atomic_store(s + 1, taken, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+#else
     __threadfence();
     side[1] = side[2];
     __threadfence();
+#endif
 }
 // GGML_CUDA_MOE_MALL_PREFETCH: a warm-up workgroup of the merge (b: its index among them). Only for a layer with CPU rows
 // whose flag is not up yet (one poll); then steps of MOE_WARM_STEP bytes, the workgroups interleaved over the ranges in
@@ -9466,10 +9494,18 @@ static __global__ void k_moe_hosted_merge(const uint32_t * d_expect, const volat
     }
     if (side && blockIdx.x == nb - 1) {   // SHEXP_STREAM: the nodes stream 1 ran for this layer are done
         if (threadIdx.x == 0) {
+#if defined(GGML_USE_HIP)
+            uint32_t * s = const_cast<uint32_t *>(side);
+            const uint32_t pub = __hip_atomic_load(s + 0, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+            while ((int32_t) (__hip_atomic_load(s + 1, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) - pub) < 0) {
+                moe_hosted_pause();
+            }
+#else
             while ((int32_t) (side[1] - side[0]) < 0) {
                 moe_hosted_pause();
             }
             __threadfence();
+#endif
         }
         return;
     }
@@ -14337,7 +14373,9 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
     // GPU_MAX_HW_QUEUES=3 (MES keeps the GPU busy at 8 compute queues) and the main stream at high priority (the HIP graph's
     // parallel stream on its launch stream's queue deadlocks the waits): replay 19k T=3 -1.9 % per pass, prefill equal;
     // tg-bench MTP -0.6 % per step
-    const bool shexp_stream = shexp_stream_mode() > 0;
+    const moe_cache_layer * cache_layer = moe_cache_layer_of(*device, gate->src[0]->data);
+    const bool is_guest = cache_layer && cache_layer->guest;
+    const bool shexp_stream = shexp_stream_mode() > 0 && !is_guest;
     bool side = false;
     if (shexp_stream && ctx.curr_stream_no == 0 && i + 4 < cgraph->n_nodes && n_tokens <= GGML_CUDA_MOE_SIDE_MAX_TOKENS) {
         const ggml_tensor * nx = cgraph->nodes[i + 4];
