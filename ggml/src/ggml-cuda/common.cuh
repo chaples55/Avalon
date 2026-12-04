@@ -1343,6 +1343,7 @@ struct ggml_cuda_graph {
     bool disable_due_to_gpu_arch = false;
     bool warmup_complete = false;
     bool split_wait = false;   // captured with a k_moe_split_wait (ggml_backend_cuda_context::split_wait_queued)
+    bool moe_gpu_fast = false;
     uint64_t uid = 0;
     int64_t last_used_time = 0;
     struct node_properties {
@@ -1649,6 +1650,7 @@ struct ggml_backend_cuda_context {
     // (ggml_cuda_host_copy_by_kernel); split_wait_captured: the graph being captured holds one
     bool split_wait_queued = false;
     bool split_wait_captured = false;
+    bool moe_gpu_fast_captured = false;
 
     // GET_ROWS left to the node that reads the gathered rows, which reads the source rows itself: a recurrent state
     // (gated delta net, cached ssm_conv: ggml_cuda_gdn_state_gather_of), the pooled keys of the lightning indexer

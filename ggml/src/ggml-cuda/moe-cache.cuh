@@ -53,6 +53,7 @@ bool ggml_cuda_moe_hosted_wait(void * stream, void * event, int device);
 void ggml_cuda_moe_split_capture_begin(int device, const void * owner);
 void ggml_cuda_moe_split_capture_end(int device, const void * owner);
 void ggml_cuda_moe_split_graph_launch(int device, const void * owner);
+void ggml_cuda_moe_hosted_prepare_graph(int device, void * stream);
 // a hosted MoE block exists (its kernels may wait for the host)
 bool ggml_cuda_moe_hosted_active();   // cudaStream_t, cudaEvent_t, the stream's device
 #if defined(GGML_USE_HIP)
