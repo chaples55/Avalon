@@ -599,28 +599,37 @@ extern "C" const llama_model_tensor_buft_override * llama_tp_buft_overrides(void
     if (!g_tp_cpu_buft) {
         g_tp_cpu_buft = ggml_backend_cpu_buffer_type();
     }
+    const bool vsplit = llama_tp_vocab_split_on();
     if (g_tp_overrides) {
         g_tp_merged_overrides.clear();
         bool has_output = false;
         for (const auto * p = g_tp_overrides; p && p->pattern; ++p) {
+            if (vsplit && strstr(p->pattern, "output") != nullptr) {
+                continue;
+            }
             g_tp_merged_overrides.push_back(*p);
             if (strstr(p->pattern, "output") != nullptr) {
                 has_output = true;
             }
         }
-        if (!has_output) {
+        if (!has_output && !vsplit) {
             g_tp_merged_overrides.push_back({ "output\\.weight", g_tp_cpu_buft });
         }
         g_tp_merged_overrides.push_back({ nullptr, nullptr });
         return g_tp_merged_overrides.data();
     }
     if (getenv("LLAMA_TP")) {
-        for (auto & o : g_tp_def_overrides) {
+        g_tp_merged_overrides.clear();
+        for (const auto & o : g_tp_def_overrides) {
             if (o.pattern) {
-                o.buft = g_tp_cpu_buft;
+                if (vsplit && strstr(o.pattern, "output") != nullptr) {
+                    continue;
+                }
+                g_tp_merged_overrides.push_back({ o.pattern, g_tp_cpu_buft });
             }
         }
-        return g_tp_def_overrides;
+        g_tp_merged_overrides.push_back({ nullptr, nullptr });
+        return g_tp_merged_overrides.data();
     }
     return nullptr;
 }
