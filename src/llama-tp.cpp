@@ -31,6 +31,40 @@ extern "C" void llama_tp_set_rank(int r) { g_tp_rank = r; }
 #include <cstring>
 #include <string>
 #include <vector>
+#include <atomic>
+#include <mutex>
+#include <unordered_map>
+
+static std::mutex g_tp_share_mu;
+static void *     g_tp_ple_data  = nullptr;
+static size_t     g_tp_ple_bytes = 0;
+struct tp_shared_buf { void * data; size_t bytes; };
+static std::unordered_map<std::string, tp_shared_buf> g_tp_shared_experts;
+static std::atomic<bool> g_tp_rank0_host_experts{false};
+
+extern "C" void llama_tp_share_ple_set(void * data, size_t bytes) {
+    std::lock_guard<std::mutex> lk(g_tp_share_mu);
+    if (data && bytes > 0) {
+        g_tp_ple_data  = data;
+        g_tp_ple_bytes = bytes;
+    }
+}
+extern "C" void * llama_tp_share_ple_get(size_t bytes) {
+    std::lock_guard<std::mutex> lk(g_tp_share_mu);
+    return (g_tp_ple_data && g_tp_ple_bytes == bytes) ? g_tp_ple_data : nullptr;
+}
+extern "C" bool llama_tp_expert_split_on(void) {
+    static const bool on = [] {
+        const char * tp = getenv("LLAMA_TP");
+        if (!tp || atoi(tp) == 0) return false;
+        const char * es = getenv("LLAMA_TP_EXPERT_SPLIT");
+        if (es && atoi(es) == 0) return false;
+        const char * cm = getenv("GGML_CUDA_MOE_CACHE_MODE");
+        if (cm && (strcmp(cm, "off") == 0 || strcmp(cm, "0") == 0)) return false;
+        return true;
+    }();
+    return on && g_tp_rank0_host_experts.load(std::memory_order_relaxed);
+}
 
 namespace {
 
@@ -150,11 +184,11 @@ void fix_nb(ggml_tensor * t) {
 
 // a private buffer to hold a gathered slice: host mappings go to plain CPU memory,
 // device tensors keep their device buffer type
-ggml_backend_buffer_t alloc_private(const ggml_tensor * t, size_t bytes) {
+ggml_backend_buffer_t alloc_private(const ggml_tensor * t, size_t bytes, ggml_backend_dev_t fallback_dev) {
     ggml_backend_buffer_type_t buft = t->buffer ? ggml_backend_buffer_get_type(t->buffer) : nullptr;
     if (buft == nullptr || ggml_backend_buft_is_host(buft)) {
-        // lazy tensors have no buffer yet; give the slice a real one on the compute device
-        ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+        // lazy tensors have no buffer yet; give the slice a real one on this rank's compute device
+        ggml_backend_dev_t dev = fallback_dev ? fallback_dev : ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
         if (!dev) {
             dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
         }
@@ -170,9 +204,14 @@ void detach_into(ggml_tensor * t, ggml_backend_buffer_t nb, const uint8_t * src,
 }
 
 void apply_rows(const std::string & name, ggml_tensor * t, const llama_model_loader::llama_tensor_weight & w,
-                llama_model_loader & ml, const std::vector<Range> & ranges, std::string & err) {
+                llama_model_loader & ml, const std::vector<Range> & ranges, ggml_backend_dev_t fallback_dev, std::string & err) {
     const int64_t rb = row_bytes_of(t);
     const int64_t total = total_count(ranges);
+    if (ml.no_alloc) {
+        t->ne[1] = total;
+        fix_nb(t);
+        return;
+    }
     if (ranges.size() == 1) {
         // contiguous slice: re-point the mapping view, no copy
         t->data = (uint8_t *) t->data + ranges[0].begin * rb;
@@ -194,7 +233,7 @@ void apply_rows(const std::string & name, ggml_tensor * t, const llama_model_loa
         memcpy(dst.data() + i * rb, fsrc + r.begin * rb, r.count * rb);
         i += r.count;
     }
-    ggml_backend_buffer_t nb = alloc_private(t, dst_bytes);
+    ggml_backend_buffer_t nb = alloc_private(t, dst_bytes, fallback_dev);
     if (!nb) {
         err = "tp: alloc failed for " + name;
         return;
@@ -205,10 +244,15 @@ void apply_rows(const std::string & name, ggml_tensor * t, const llama_model_loa
 }
 
 void apply_cols(const std::string & name, ggml_tensor * t, const llama_model_loader::llama_tensor_weight & w,
-                llama_model_loader & ml, const std::vector<Range> & ranges, std::string & err) {
+                llama_model_loader & ml, const std::vector<Range> & ranges, ggml_backend_dev_t fallback_dev, std::string & err) {
     const int64_t rb_full = row_bytes_of(t);
     const int64_t ne1 = t->ne[1];
     const int64_t total = total_count(ranges);
+    if (ml.no_alloc) {
+        t->ne[0] = total;
+        fix_nb(t);
+        return;
+    }
     const int64_t blk = ggml_blck_size(t->type);
     const int64_t ts  = ggml_type_size(t->type);
     const int64_t full_bytes = ne1 * rb_full;
@@ -230,7 +274,7 @@ void apply_cols(const std::string & name, ggml_tensor * t, const llama_model_loa
             d0 += r.count / blk * ts;
         }
     }
-    ggml_backend_buffer_t nb = alloc_private(t, dst_bytes);
+    ggml_backend_buffer_t nb = alloc_private(t, dst_bytes, fallback_dev);
     if (!nb) {
         err = "tp: alloc failed for " + name;
         return;
@@ -322,6 +366,41 @@ bool llama_tp_post_load(llama_model_base & model, llama_model_loader & ml,
 
     const auto & tmap = llama_internal_get_tensor_map((const llama_model *) &model);
 
+    // T4 shared host RAM: rank 0 publishes its host-backed routed-expert addresses; rank 1 points
+    // straight at them so both GPUs DMA from one 48.6 GiB pinned host copy (0 extra RAM, 0 extra disk I/O).
+    if (!ml.no_alloc) {
+        std::lock_guard<std::mutex> lk(g_tp_share_mu);
+        size_t n_shared = 0;
+        for (auto & [name, t] : tmap) {
+            if (!t || !t->data || !t->buffer || !ggml_backend_buffer_is_host(t->buffer)) {
+                continue;
+            }
+            const bool is_exp = (name.find("ffn_exps_packed") != std::string::npos) ||
+                                (name.find("_exps.") != std::string::npos);
+            if (!is_exp) {
+                continue;
+            }
+            const size_t nb = ggml_nbytes(t);
+            if (rank == 0) {
+                g_tp_shared_experts[name] = { t->data, nb };
+                n_shared++;
+            } else {
+                auto it = g_tp_shared_experts.find(name);
+                if (it != g_tp_shared_experts.end() && it->second.bytes == nb && it->second.data) {
+                    t->data = it->second.data;
+                    n_shared++;
+                }
+            }
+        }
+        if (rank == 0) {
+            g_tp_rank0_host_experts.store(n_shared > 0, std::memory_order_relaxed);
+        }
+        if (n_shared > 0) {
+            fprintf(stderr, "tp: rank %d %s %zu host-backed expert tensors\n",
+                    rank, rank == 0 ? "published" : "shared", n_shared);
+        }
+    }
+
     for (auto & [name, t] : tmap) {
         int il = -1;
         if (sscanf(name.c_str(), "blk.%d.", &il) != 1) {
@@ -367,10 +446,11 @@ bool llama_tp_post_load(llama_model_base & model, llama_model_loader & ml,
             return false;
         }
 
+        ggml_backend_dev_t fallback_dev = model.devices.empty() ? nullptr : model.devices[0].dev;
         if (mode == ROWS) {
-            apply_rows(name, t, w, ml, ranges, err);
+            apply_rows(name, t, w, ml, ranges, fallback_dev, err);
         } else {
-            apply_cols(name, t, w, ml, ranges, err);
+            apply_cols(name, t, w, ml, ranges, fallback_dev, err);
         }
         if (!err.empty()) {
             return false;
@@ -454,25 +534,43 @@ static const llama_model_tensor_buft_override * g_tp_overrides = nullptr;
 extern "C" void llama_tp_set_buft_overrides(const llama_model_tensor_buft_override * o) { g_tp_overrides = o; }
 static ggml_backend_buffer_type_t g_tp_cpu_buft = nullptr;
 static llama_model_tensor_buft_override g_tp_def_overrides[] = {
-    { "blk\.[0-9]+\.ffn_gate_exps\.weight",  nullptr },
-    { "blk\.[0-9]+\.ffn_up_exps\.weight",    nullptr },
-    { "blk\.[0-9]+\.ffn_down_exps\.weight",  nullptr },
+    { "blk\\.[0-9]+\\.ffn_exps_packed",            nullptr },
+    { "blk\\.[0-9]+\\.ffn_gate_exps\\.weight",     nullptr },
+    { "blk\\.[0-9]+\\.ffn_up_exps\\.weight",       nullptr },
+    { "blk\\.[0-9]+\\.ffn_gate_up_exps\\.weight",  nullptr },
+    { "blk\\.[0-9]+\\.ffn_down_exps\\.weight",     nullptr },
+    { "output\\.weight",                           nullptr },
     { nullptr, nullptr },
 };
+static std::vector<llama_model_tensor_buft_override> g_tp_merged_overrides;
 extern "C" const llama_model_tensor_buft_override * llama_tp_buft_overrides(void) {
-    if (g_tp_overrides) {
-        return g_tp_overrides;
-    }
-    if (getenv("LLAMA_TP") && g_tp_cpu_buft == nullptr) {
+    if (!g_tp_cpu_buft) {
         g_tp_cpu_buft = ggml_backend_cpu_buffer_type();
+    }
+    if (g_tp_overrides) {
+        g_tp_merged_overrides.clear();
+        bool has_output = false;
+        for (const auto * p = g_tp_overrides; p && p->pattern; ++p) {
+            g_tp_merged_overrides.push_back(*p);
+            if (strstr(p->pattern, "output") != nullptr) {
+                has_output = true;
+            }
+        }
+        if (!has_output) {
+            g_tp_merged_overrides.push_back({ "output\\.weight", g_tp_cpu_buft });
+        }
+        g_tp_merged_overrides.push_back({ nullptr, nullptr });
+        return g_tp_merged_overrides.data();
+    }
+    if (getenv("LLAMA_TP")) {
         for (auto & o : g_tp_def_overrides) {
             if (o.pattern) {
                 o.buft = g_tp_cpu_buft;
             }
         }
-        g_tp_overrides = g_tp_def_overrides;
+        return g_tp_def_overrides;
     }
-    return g_tp_overrides;
+    return nullptr;
 }
 
 extern "C" void llama_tp_slots_reset(void) {

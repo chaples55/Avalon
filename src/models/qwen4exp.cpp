@@ -2237,7 +2237,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
     // LLAMA_TP_BOTH_FFN=1 (bisect): rank 1 also runs the routed experts, so a no-slice
     // run sums two full block outputs. The real path leaves routed experts on rank 0.
     static const bool both_ffn = getenv("LLAMA_TP_BOTH_FFN") && atoi(getenv("LLAMA_TP_BOTH_FFN")) != 0;
-    if (llama_tp_get_rank() == 1 && !tp_draft && !both_ffn) {
+    const bool tp_disjoint = llama_tp_expert_split_on();
+    if (llama_tp_get_rank() == 1 && !tp_draft && !both_ffn && !tp_disjoint) {
         if (ffn_shexp) {
             cur = ffn_shexp;
         }

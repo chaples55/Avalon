@@ -2063,7 +2063,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // tensor-parallel (plan T2): slice the loaded tensors down to this rank, then localize the hparams
     int tp_rank_p   = params.tp_rank;
     int tp_nranks_p = params.tp_nranks;
-    if (tp_rank_p < 0 && getenv("LLAMA_TP") && atoi(getenv("LLAMA_TP")) != 0) {
+    if (tp_rank_p < 0 && !params.load_mtp && getenv("LLAMA_TP") && atoi(getenv("LLAMA_TP")) != 0) {
         // the primary model is rank 0: the flag reaches it through the environment,
         // since model_params are assembled by the common path without TP plumbing
         tp_rank_p   = 0;
@@ -2087,7 +2087,15 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // arena's margin (GGML_CUDA_MOE_ARENA_MARGIN_MB, 4096: one for what comes between this and the arena's decision, the
     // draft and the context, one for after it). Never in part: its rows are hashed, so a part in RAM serves as many
     // reads as the same bytes of page cache would. Else the rows stay mapped and prefetched as before
-    if (per_layer_tok_embd && ml.lazy.has(per_layer_tok_embd) && per_layer_tok_embd->data) {
+    if (per_layer_tok_embd && per_layer_tok_embd->data && tp_rank_p > 0) {
+        const size_t ple = ggml_nbytes(per_layer_tok_embd);
+        if (void * shared_ple = llama_tp_share_ple_get(ple)) {
+            per_layer_tok_embd->data = shared_ple;
+            can_prefetch.erase(per_layer_tok_embd);
+            LLAMA_LOG_INFO("%s: PLE table in RAM: shared from TP rank 0 (%.0f MiB, 0 extra RAM)\n",
+                    __func__, ple / (1024.0 * 1024.0));
+        }
+    } else if (per_layer_tok_embd && ml.lazy.has(per_layer_tok_embd) && per_layer_tok_embd->data) {
         const size_t ple = ggml_nbytes(per_layer_tok_embd);
         // the other weights' bytes in host memory, their ranges merged: a packed layer's gate, up and down are views
         // of one region, each spanning nearly all of it (summed, 146 272 MiB for 49 743 MiB of experts)
@@ -2125,6 +2133,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             // the two pages at its ends stay mapped (shared with the neighbours): their rows need no prefetch to speak of
             if (got + 2 * 65536 >= ple) {
                 can_prefetch.erase(per_layer_tok_embd);
+            }
+            if (tp_rank_p == 0 && got > 0) {
+                llama_tp_share_ple_set(per_layer_tok_embd->data, ple);
             }
             // DIAGNOSTIC (LLAMA_PLE_RAM_VERIFY=1): the table compared with the file, read again through the page cache
             if (getenv("LLAMA_PLE_RAM_VERIFY") && atoi(getenv("LLAMA_PLE_RAM_VERIFY")) != 0) {

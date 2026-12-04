@@ -603,8 +603,8 @@ llama_context::llama_context(
         if (tp_on) {
             llama_tp_set_rank(0);   // this thread builds rank 0's graphs (post_load no longer stamps it)
         }
-        if (tp_on && params.tp_child == 0 && stage_b == 0 && params.stage_device < 0 &&
-                params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && true) {
+        if (tp_on && !model.hparams.no_alloc && params.tp_child == 0 && stage_b == 0 && params.stage_device < 0 &&
+                params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
             llama_context_params pr = params_orig;
             pr.tp_child     = 1;
             pr.n_batch      = params.n_batch;

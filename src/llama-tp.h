@@ -17,4 +17,14 @@ bool llama_tp_post_load(llama_model_base & model, llama_model_loader & ml,
 // in rounds of up to 1024 rows
 struct ggml_tensor * llama_tp_wrap(struct ggml_context * ctx, struct ggml_tensor * cur, int64_t n_tokens);
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+void llama_tp_share_ple_set(void * data, size_t bytes);
+void * llama_tp_share_ple_get(size_t bytes);
+bool llama_tp_expert_split_on(void);
+#ifdef __cplusplus
+}
+#endif
+
 

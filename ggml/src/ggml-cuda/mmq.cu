@@ -1379,14 +1379,15 @@ static int moe_block_grouped_impl(ggml_backend_cuda_context & ctx, const ggml_cg
         }
     }
     const ggml_cuda_moe_prefill_split_cb * split_cb = hooks ? hooks->split_cb : nullptr;
-    const bool use_split = f16 && dsum && split_cb && split_cb->skip_expert != nullptr;
+    const bool use_split = f16 && split_cb && split_cb->skip_expert != nullptr;
+    GGML_ASSERT(!split_cb || !split_cb->skip_expert || f16);
     if (use_split && drows_cap && !drows_idx) {
         // single-pass combine16 does not support masked rows; fall back to atomic sum_w on GPU0
         drows_cap = false;
     }
     if (drows_cap) {
         // every row is written apart, then the combine writes every token's row
-    } else if (dsum && (two || f16)) {
+    } else if ((dsum && (two || f16)) || (use_split && !dsum)) {
         CUDA_CHECK(cudaMemsetAsync(down->data, 0, ggml_nbytes(down), stream));
     } else if (dsum) {
         const int64_t ids_stride = (int64_t) (ids->nb[1]/sizeof(int32_t));

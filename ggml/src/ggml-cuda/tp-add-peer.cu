@@ -1,4 +1,5 @@
 #include "tp-add-peer.cuh"
+#include "moe-cache.cuh"
 
 #include <atomic>
 #include <cstdio>
@@ -598,7 +599,9 @@ void ggml_cuda_op_tp_add_peer(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         if (ta) {
             CUDA_CHECK(hipEventRecord(ta->pub1, ctx.stream()));
         }
-        CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+        if (!ggml_cuda_moe_hosted_wait((void *) ctx.stream(), nullptr, ctx.device)) {
+            CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+        }
         if (ta) {
             float ms = 0;
             CUDA_CHECK(hipEventElapsedTime(&ms, ta->pub0, ta->pub1));
