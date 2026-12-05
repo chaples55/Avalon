@@ -11502,6 +11502,44 @@ static void moe_hosted_serve_one(moe_hosted_state * st, uint32_t seq) {
         }
     }
     int n_cpu = moe_hosted_plan(*st, *layer, layer->h_ids, rows, layer->h_plan, cpu_rows.data(), &layer->h_flags[0], seq);
+    {   // DIAGNOSTIC GGML_CUDA_MOE_PREGATE_RECALL=N (Tier 3.4, with GGML_CUDA_MOE_PREGATE=k): every N layers, of the rows
+        // that missed the cache, how many experts the previous layer's pregate had predicted for this layer
+        static const int every = getenv("GGML_CUDA_MOE_PREGATE_RECALL") ? atoi(getenv("GGML_CUDA_MOE_PREGATE_RECALL")) : 0;
+        if (every > 0 && pregate_k > 0 && slot > 0) {
+            static long long r_layers = 0, r_with = 0, r_miss = 0, r_hit = 0, r_miss1 = 0, r_hit1 = 0;
+            moe_hosted_layer * prev = nullptr;
+            {
+                std::lock_guard<std::mutex> lock(st->mu);
+                prev = st->layers[slot - 1].get();
+            }
+            const int32_t * pred = prev ? prev->h_pred : nullptr;
+            r_layers++;
+            if (pred && (uint32_t) __atomic_load_n(&pred[0], __ATOMIC_ACQUIRE) == seq - 1 && n_cpu > 0) {
+                r_with++;
+                const int n = pred[1];
+                int hit = 0;
+                for (int a = 0; a < n_cpu; a++) {
+                    const int32_t e = layer->h_ids[cpu_rows[a]];
+                    bool found = false;
+                    for (int b = 0; b < n && !found; b++) {
+                        found = pred[2 + b] == e;
+                    }
+                    hit += found;
+                }
+                r_miss += n_cpu;
+                r_hit += hit;
+                if (n_cpu == 1) {
+                    r_miss1++;
+                    r_hit1 += hit;
+                }
+            }
+            if (r_layers % every == 0) {
+                fprintf(stderr, "pregate recall: %lld layers, %lld with misses and a prediction: missed rows %lld, predicted %lld (%.1f%%); "
+                        "single-miss layers %lld, predicted %lld (%.1f%%)\n", r_layers, r_with, r_miss, r_hit,
+                        r_miss ? 100.0 * r_hit / r_miss : 0.0, r_miss1, r_hit1, r_miss1 ? 100.0 * r_hit1 / r_miss1 : 0.0);
+            }
+        }
+    }
     // DIAGNOSTIC GGML_CUDA_MOE_PLAN_TAIL=0: the plan's bookkeeping right after it, before the CPU rows (as before 18 Nov.)
     static const bool tail_late = !getenv("GGML_CUDA_MOE_PLAN_TAIL") || atoi(getenv("GGML_CUDA_MOE_PLAN_TAIL")) != 0;
     if (!tail_late) {

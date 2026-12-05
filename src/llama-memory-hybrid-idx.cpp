@@ -106,6 +106,25 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
 }
 
 void llama_memory_hybrid_idx::sync_device(ggml_backend_sched_t sched) {
+    // DIAGNOSTIC (LLAMA_UBATCH_TIMING_1=1): the host time of this call, by path, every 1000 calls
+    static const bool t_on = getenv("LLAMA_UBATCH_TIMING_1") && atoi(getenv("LLAMA_UBATCH_TIMING_1")) != 0;
+    static long long t_n = 0, t_async = 0, t_sync = 0, t_none = 0, t_bytes = 0;
+    static double t_us = 0.0;
+    const int64_t t0 = t_on ? ggml_time_us() : 0;
+    int path = 0;
+    struct t_guard {
+        bool on; int64_t t0; int & path;
+        ~t_guard() {
+            if (!on) return;
+            t_us += (ggml_time_us() - t0);
+            (path == 1 ? t_async : path == 2 ? t_sync : t_none)++;
+            if (++t_n % 1000 == 0) {
+                fprintf(stderr, "sync_device: %lld calls, mean %.1f us, async %lld, sync %lld, nothing %lld, bytes %lld\n",
+                        t_n, t_us / 1000.0, t_async, t_sync, t_none, t_bytes);
+                t_us = 0.0;
+            }
+        }
+    } tg{t_on, t0, path};
     llama_memory_hybrid::sync_device(sched);
     if (cell_pos_dev == nullptr) {
         return;
@@ -127,9 +146,12 @@ void llama_memory_hybrid_idx::sync_device(ggml_backend_sched_t sched) {
             break;
         }
     }
+    t_bytes += (long long) size;
     if (backend) {
+        path = 1;
         ggml_backend_tensor_set_async(backend, cell_pos_dev, cell_pos_stage + lo, offs, size);
     } else {
+        path = 2;
         ggml_backend_tensor_set(cell_pos_dev, cell_pos_stage + lo, offs, size);
     }
     cells.pos_dirty_clear();
