@@ -8285,6 +8285,11 @@ struct moe_hosted_state {
     // stale, every row resident by now; 1; 2-3; 4+) and by tokens (1; 2-5; 6+)
     uint64_t slow_cpu[4] = {0, 0, 0, 0};
     uint64_t slow_tok[3] = {0, 0, 0};
+    // GGML_CUDA_MOE_SPLIT_ADAPT_GUEST_FIX: the guest (MTP) layers planned during a fast pass, counted apart from slow_layers
+    // (a guest layer is never fast: gpu_fast excludes it); STATS: the fast graphs launched, those of the NOSPLIT variant,
+    // and those launched while every card's next variant was NOSPLIT
+    uint64_t guest_layers = 0;
+    uint64_t g_fast = 0, g_nosplit = 0, g_all_nosplit = 0;
     uint64_t sync_calls = 0;
     uint64_t sync_layers = 0;
     bool fast_logged = false;
@@ -8303,6 +8308,11 @@ static bool moe_gpu_fast_on() {
 }
 static bool moe_gpu_fast_stats_on() {
     static const bool on = getenv("GGML_CUDA_MOE_GPU_FAST_STATS") && atoi(getenv("GGML_CUDA_MOE_GPU_FAST_STATS")) != 0;
+    return on;
+}
+// GGML_CUDA_MOE_SPLIT_ADAPT_GUEST_FIX=0: guest layers count as slow again (the behaviour before it)
+static bool moe_split_adapt_guest_fix() {
+    static const bool on = !getenv("GGML_CUDA_MOE_SPLIT_ADAPT_GUEST_FIX") || atoi(getenv("GGML_CUDA_MOE_SPLIT_ADAPT_GUEST_FIX")) != 0;
     return on;
 }
 struct moe_shadow_sync_batch {
@@ -10262,8 +10272,17 @@ static int moe_hosted_plan(moe_hosted_state & st, moe_hosted_layer & layer, cons
             moe_arena_restore_start_locked(session, device);
         }
         const bool fast_pass = st.gpu_fast_active.load(std::memory_order_acquire);
+        bool guest_plan = false;
         if (fast_pass) {
-            st.slow_layers++;
+            if (moe_split_adapt_guest_fix()) {
+                const moe_cache_layer * cl = moe_cache_layer_of(device, layer.gate_w->data);
+                guest_plan = cl && cl->guest;
+            }
+            if (guest_plan) {
+                st.guest_layers++;
+            } else {
+                st.slow_layers++;
+            }
         }
         if (defer && !fast_pass && layer.layer_number == device.main_first) {
             device.deferred.clear();   // a new pass, a new list
@@ -10385,7 +10404,7 @@ static int moe_hosted_plan(moe_hosted_state & st, moe_hosted_layer & layer, cons
                 cpu_rows[n_cpu++] = row;
             }
         }
-        if (fast_pass && moe_gpu_fast_stats_on()) {
+        if (fast_pass && !guest_plan && moe_gpu_fast_stats_on()) {
             st.slow_cpu[n_cpu <= 0 ? 0 : n_cpu == 1 ? 1 : n_cpu <= 3 ? 2 : 3]++;
             const int n_tok = layer.n_used > 0 ? rows / layer.n_used : 1;
             st.slow_tok[n_tok <= 1 ? 0 : n_tok <= 5 ? 1 : 2]++;
@@ -11995,8 +12014,11 @@ static void moe_hosted_finish_fast_pass(moe_hosted_state & st) {
             st.fast_ema = st.fast_ema < 0.0 ? r : st.fast_ema * (15.0 / 16.0) + r * (1.0 / 16.0);
             const bool was = st.nosplit_mode.load(std::memory_order_relaxed);
             bool now = was;
-            if (!was && st.fast_ema >= 0.66) { now = true; }
-            else if (was && st.fast_ema < 0.52) { now = false; }
+            // GGML_CUDA_MOE_SPLIT_ADAPT_ON / _OFF: the EMA that picks NOSPLIT / back to SPLIT (0.66 / 0.52 before)
+            static const double th_on = getenv("GGML_CUDA_MOE_SPLIT_ADAPT_ON") ? atof(getenv("GGML_CUDA_MOE_SPLIT_ADAPT_ON")) : 0.60;
+            static const double th_off = getenv("GGML_CUDA_MOE_SPLIT_ADAPT_OFF") ? atof(getenv("GGML_CUDA_MOE_SPLIT_ADAPT_OFF")) : 0.45;
+            if (!was && st.fast_ema >= th_on) { now = true; }
+            else if (was && st.fast_ema < th_off) { now = false; }
             if (now != was) {
                 st.nosplit_mode.store(now, std::memory_order_relaxed);
                 static const bool log_sw = getenv("GGML_CUDA_MOE_GPU_FAST_STATS") && atoi(getenv("GGML_CUDA_MOE_GPU_FAST_STATS")) != 0;
@@ -12015,18 +12037,21 @@ static void moe_hosted_finish_fast_pass(moe_hosted_state & st) {
     static const bool fast_stats = getenv("GGML_CUDA_MOE_GPU_FAST_STATS") && atoi(getenv("GGML_CUDA_MOE_GPU_FAST_STATS")) != 0;
     if (fast_stats && st.fast_layers + st.slow_layers > 0 && ((st.fast_layers + st.slow_layers) % 5000) < 48) {
         fprintf(stderr, "[moe-cache] CUDA%d gpu-fast stats: fast=%llu slow=%llu (%.1f%%) syncs=%llu (%llu dirty)"
-                " slow-by-cpu-rows 0(stale)=%llu 1=%llu 2-3=%llu 4+=%llu slow-by-tokens 1=%llu 2-5=%llu 6+=%llu\n",
+                " slow-by-cpu-rows 0(stale)=%llu 1=%llu 2-3=%llu 4+=%llu slow-by-tokens 1=%llu 2-5=%llu 6+=%llu"
+                " guest=%llu graphs fast=%llu nosplit=%llu all-cards-nosplit=%llu ema=%.3f\n",
                 device.physical, (unsigned long long) st.fast_layers, (unsigned long long) st.slow_layers,
                 100.0 * st.fast_layers / (double) (st.fast_layers + st.slow_layers),
                 (unsigned long long) st.sync_calls, (unsigned long long) st.sync_layers,
                 (unsigned long long) st.slow_cpu[0], (unsigned long long) st.slow_cpu[1], (unsigned long long) st.slow_cpu[2],
                 (unsigned long long) st.slow_cpu[3], (unsigned long long) st.slow_tok[0], (unsigned long long) st.slow_tok[1],
-                (unsigned long long) st.slow_tok[2]);
+                (unsigned long long) st.slow_tok[2], (unsigned long long) st.guest_layers, (unsigned long long) st.g_fast,
+                (unsigned long long) st.g_nosplit, (unsigned long long) st.g_all_nosplit, st.fast_ema);
     }
 }
 
 void ggml_cuda_moe_hosted_prepare_graph(int device, void * stream_ptr, bool nosplit) {
     moe_hosted_state * st = nullptr;
+    bool all_nosplit = false;
     {
         std::lock_guard<std::mutex> lock(g_hosted_mu);
         for (const auto & entry : g_hosted) {
@@ -12035,9 +12060,23 @@ void ggml_cuda_moe_hosted_prepare_graph(int device, void * stream_ptr, bool nosp
                 break;
             }
         }
+        if (st && moe_gpu_fast_stats_on()) {
+            all_nosplit = true;
+            for (const auto & entry : g_hosted) {
+                if (entry.second && !entry.second->nosplit_mode.load(std::memory_order_relaxed)) {
+                    all_nosplit = false;
+                    break;
+                }
+            }
+        }
     }
     if (!st || !st->session || !st->device) {
         return;
+    }
+    if (moe_gpu_fast_stats_on()) {
+        st->g_fast++;
+        st->g_nosplit += nosplit ? 1 : 0;
+        st->g_all_nosplit += all_nosplit ? 1 : 0;
     }
     std::vector<moe_hosted_layer *> layers;
     {
