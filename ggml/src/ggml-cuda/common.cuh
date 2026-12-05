@@ -1669,6 +1669,11 @@ struct ggml_backend_cuda_context {
     // the captured graph's own rescue memory (ggml_cuda_graph::rescue_mem) while it is captured, the next of it to use
     std::vector<std::pair<void *, size_t>> * rescue_pool = nullptr;
     size_t rescue_pool_next = 0;
+    // the rescue memory of a graph evaluated without a capture (a replay-less graph, the MTP draft's after a prompt-cache
+    // restore): pooled as well, kept until the context goes, so that no rescue is ever freed after its graph. Freeing it
+    // took a cudaDeviceSynchronize, which waits on the MoE kernels that spin on flags only this thread sets: a deadlock,
+    // GPU at 100% and the server stuck in hipDeviceSynchronize (5 Dec., Run 2)
+    std::vector<std::pair<void *, size_t>> rescue_mem_eager;
     // nodes another kernel computes (the shared expert's gate, in the hosted MoE block's merge): skipped
     std::unordered_set<const ggml_tensor *> absorbed;
 

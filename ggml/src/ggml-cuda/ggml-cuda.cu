@@ -990,6 +990,9 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     if (q8_1_reuse.buf != nullptr) {
         CUDA_CHECK(cudaFree(q8_1_reuse.buf));
     }
+    for (auto & m : rescue_mem_eager) {
+        CUDA_CHECK(cudaFree(m.first));
+    }
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
             if (streams[i][j] != nullptr) {
@@ -8480,8 +8483,10 @@ static void ggml_cuda_elided_release(ggml_backend_cuda_context * cuda_ctx) {
             s.first->data = s.second;
         }
         if (!r.pooled) {
+            // not reached from ggml_cuda_graph_evaluate_and_capture (always pooled): the compute stream only, never
+            // the whole device (the MoE kernels waiting on the host are on other streams)
             if (!sync) {
-                CUDA_CHECK(cudaDeviceSynchronize());
+                CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
                 sync = true;
             }
             CUDA_CHECK(cudaFree(r.mem));
@@ -8502,6 +8507,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         cuda_ctx->rescue_pool_next = 0;
     }
 #endif // USE_CUDA_GRAPH
+    // no capture: the context's own pool (ggml_backend_cuda_context::rescue_mem_eager), never freed per graph
+    if (cuda_ctx->rescue_pool == nullptr) {
+        cuda_ctx->rescue_pool      = &cuda_ctx->rescue_mem_eager;
+        cuda_ctx->rescue_pool_next = 0;
+    }
     bool graph_evaluated_or_captured = false;
     cuda_ctx->split_wait_captured = false;
     cuda_ctx->moe_gpu_fast_captured = false;
