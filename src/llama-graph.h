@@ -986,6 +986,10 @@ public:
     std::vector<ggml_tensor *> t_candidates;
 
     std::vector<llm_graph_input_ptr> inputs;
+    // LLAMA_UBATCH_TIMING_1 diagnostic: per-input host time of 1-token ubatches
+    std::vector<double> t1_acc;
+    double t1_flush = 0.0;
+    int t1_n = 0;
     std::vector<llm_graph_fused_node> fused_nodes;
 
     ggml_context_ptr ctx_compute;

@@ -1554,15 +1554,44 @@ void llm_graph_result::set_inputs(const llama_ubatch * ubatch) {
     // DIAGNOSTIC (LLAMA_UBATCH_TIMING=1): the host time of each input of a ubatch of more than 1024 tokens
     static const bool timing = getenv("LLAMA_UBATCH_TIMING") && atoi(getenv("LLAMA_UBATCH_TIMING")) != 0;
     const bool t_on = timing && ubatch->n_tokens > 1024;
+    // DIAGNOSTIC (LLAMA_UBATCH_TIMING_1=1): the mean host time of each input of 1-token ubatches, per graph result,
+    // over 1000 (the flush of the batched copies at the guard's end counted as "flush")
+    static const bool timing1 = getenv("LLAMA_UBATCH_TIMING_1") && atoi(getenv("LLAMA_UBATCH_TIMING_1")) != 0;
+    const bool t1_on = timing1 && ubatch->n_tokens == 1;
     std::string t_line;
-    for (auto & input : inputs) {
-        const int64_t t0 = t_on ? ggml_time_us() : 0;
+    for (size_t k = 0; k < inputs.size(); k++) {
+        auto & input = inputs[k];
+        const int64_t t0 = (t_on || t1_on) ? ggml_time_us() : 0;
         input->set_input(ubatch);
         if (t_on) {
             const int64_t dt = ggml_time_us() - t0;
             if (dt >= 500) {
                 t_line += format(" %s %.1f", typeid(*input).name(), dt / 1e3);
             }
+        }
+        if (t1_on) {
+            if (t1_acc.size() < inputs.size()) {
+                t1_acc.resize(inputs.size(), 0.0);
+            }
+            t1_acc[k] += (ggml_time_us() - t0) / 1e3;
+        }
+    }
+    if (t1_on) {
+        const int64_t tf = ggml_time_us();
+        ggml_backend_cuda_h2d_batch_end();
+        t1_flush += (ggml_time_us() - tf) / 1e3;
+        ggml_backend_cuda_h2d_batch_begin();
+        if (++t1_n >= 1000) {
+            std::string line;
+            for (size_t k = 0; k < inputs.size() && k < t1_acc.size(); k++) {
+                if (t1_acc[k] >= 0.5) {
+                    line += format(" %s %.1f", typeid(*inputs[k]).name(), t1_acc[k]);
+                }
+            }
+            fprintf(stderr, "set_inputs: 1-token inputs (graph %p, mean of 1000, us):%s flush %.1f\n", (void *) this, line.c_str(), t1_flush);
+            std::fill(t1_acc.begin(), t1_acc.end(), 0.0);
+            t1_flush = 0.0;
+            t1_n = 0;
         }
     }
     if (t_on) {
