@@ -1148,7 +1148,7 @@ static __global__ void tp_exchange_spin_1blk_q8_kernel(
 }
 
 bool ggml_cuda_tp_fusable(ggml_backend_cuda_context & ctx, const ggml_tensor * dst, ggml_cuda_tp_xargs * out) {
-    static const bool fuse_on = getenv("GGML_TP_FUSE_K1") && atoi(getenv("GGML_TP_FUSE_K1")) != 0;
+    static const bool fuse_on = !getenv("GGML_TP_FUSE_K1") || atoi(getenv("GGML_TP_FUSE_K1")) != 0;
     if (!fuse_on || !g_tp_mem || dst->op != GGML_OP_TP_ADD_PEER) {
         return false;
     }

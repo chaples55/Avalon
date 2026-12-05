@@ -4205,7 +4205,7 @@ static void ggml_cuda_bounce_pinned_copy(ggml_backend_cuda_context * cuda_ctx, c
     }
 }
 
-// GGML_CUDA_SET_SMALL=1 (Tier 3.3a): an asynchronous set of a few bytes (the indexer's changed cell positions before a
+// GGML_CUDA_SET_SMALL (Tier 3.3a, default on; 0 disables): an asynchronous set of a few bytes (the indexer's changed cell positions before a
 // decode graph: 4 - 20 bytes) as a kernel with the bytes in its arguments, on the compute stream: stream-ordered, no
 // wait, and no host buffer that must outlive the call. The synchronous DMA below costs ~35 us a graph (MTP draft pass).
 #define GGML_CUDA_SET_SMALL_MAX 256
@@ -4218,7 +4218,7 @@ static __global__ void k_ggml_cuda_set_small(uint8_t * __restrict__ dst, const g
     }
 }
 static bool ggml_cuda_set_small_on() {
-    static const bool on = getenv("GGML_CUDA_SET_SMALL") && atoi(getenv("GGML_CUDA_SET_SMALL")) != 0;
+    static const bool on = !getenv("GGML_CUDA_SET_SMALL") || atoi(getenv("GGML_CUDA_SET_SMALL")) != 0;
     return on;
 }
 // up to GGML_CUDA_SET_RING_MAX bytes: through a ring of pinned, mapped slots read by a copy kernel on the compute stream
