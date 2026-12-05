@@ -1145,13 +1145,29 @@ static __global__ void k_ggml_cuda_h2d_scatter(
     }
 }
 
+// GGML_CUDA_H2D_ASYNC (plan 2P.4, default on): a flushed batch is not waited for on the host. The batch's staging is a
+// ring of GGML_CUDA_H2D_SLOTS slots (a slot is reused once its scatter's event completed), and the next graph of the
+// thread on that device waits for the scatter's event on its own stream (ggml_cuda_h2d_wait_pending) before it starts.
+// Every other reader of the inputs runs on the once stream, after the scatter, as before. 0: one slot, host sync.
+static constexpr int GGML_CUDA_H2D_SLOTS = 4;
+static bool ggml_cuda_h2d_async() {
+    static const bool on = !getenv("GGML_CUDA_H2D_ASYNC") || atoi(getenv("GGML_CUDA_H2D_ASYNC")) != 0;
+    return on;
+}
+
 struct ggml_cuda_h2d_batch_state {
     int    depth = 0;
-    void * h_mem[GGML_CUDA_MAX_DEVICES]   = {};
+    void * h_mem[GGML_CUDA_MAX_DEVICES]   = {};   // the current slot's
     void * d_mem[GGML_CUDA_MAX_DEVICES]   = {};
     int    n_descs[GGML_CUDA_MAX_DEVICES] = {};
     size_t used[GGML_CUDA_MAX_DEVICES]    = {};
     bool   oom[GGML_CUDA_MAX_DEVICES]     = {};
+    void *      h_slot[GGML_CUDA_MAX_DEVICES][GGML_CUDA_H2D_SLOTS]    = {};
+    void *      d_slot[GGML_CUDA_MAX_DEVICES][GGML_CUDA_H2D_SLOTS]    = {};
+    cudaEvent_t ev[GGML_CUDA_MAX_DEVICES][GGML_CUDA_H2D_SLOTS]        = {};
+    bool        ev_used[GGML_CUDA_MAX_DEVICES][GGML_CUDA_H2D_SLOTS]   = {};
+    int         slot[GGML_CUDA_MAX_DEVICES]                           = {};
+    cudaEvent_t pending[GGML_CUDA_MAX_DEVICES]                        = {};   // the last scatter not waited for
 };
 static thread_local ggml_cuda_h2d_batch_state g_h2d_batch;
 
@@ -1164,27 +1180,38 @@ static bool ggml_cuda_h2d_batch_ensure(int device) {
     }
     ggml_cuda_set_device(device);
     const size_t total = GGML_CUDA_H2D_DESC_BYTES + GGML_CUDA_H2D_STAGE_BYTES;
-    void * h = nullptr;
-    void * d = nullptr;
+    const int n_slots = ggml_cuda_h2d_async() ? GGML_CUDA_H2D_SLOTS : 1;
+    for (int s = 0; s < n_slots; ++s) {
+        void * h = nullptr;
+        void * d = nullptr;
 #if defined(GGML_USE_HIP)
-    if (hipHostMalloc(&h, total, hipHostMallocMapped | hipHostMallocPortable) != hipSuccess ||
-        hipHostGetDevicePointer(&d, h, 0) != hipSuccess) {
-        if (h) { (void) hipHostFree(h); }
-        (void) hipGetLastError();
-        g_h2d_batch.oom[device] = true;
-        return false;
-    }
+        if (hipHostMalloc(&h, total, hipHostMallocMapped | hipHostMallocPortable) != hipSuccess ||
+            hipHostGetDevicePointer(&d, h, 0) != hipSuccess) {
+            if (h) { (void) hipHostFree(h); }
+            (void) hipGetLastError();
+            g_h2d_batch.oom[device] = true;
+            return false;
+        }
 #else
-    if (cudaHostAlloc(&h, total, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
-        cudaHostGetDevicePointer(&d, h, 0) != cudaSuccess) {
-        if (h) { (void) cudaFreeHost(h); }
-        (void) cudaGetLastError();
-        g_h2d_batch.oom[device] = true;
-        return false;
-    }
+        if (cudaHostAlloc(&h, total, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+            cudaHostGetDevicePointer(&d, h, 0) != cudaSuccess) {
+            if (h) { (void) cudaFreeHost(h); }
+            (void) cudaGetLastError();
+            g_h2d_batch.oom[device] = true;
+            return false;
+        }
 #endif
-    g_h2d_batch.h_mem[device] = h;
-    g_h2d_batch.d_mem[device] = d;
+        if (n_slots > 1 && cudaEventCreateWithFlags(&g_h2d_batch.ev[device][s], cudaEventDisableTiming) != cudaSuccess) {
+            (void) cudaGetLastError();
+            g_h2d_batch.oom[device] = true;
+            return false;
+        }
+        g_h2d_batch.h_slot[device][s] = h;
+        g_h2d_batch.d_slot[device][s] = d;
+    }
+    g_h2d_batch.slot[device]  = 0;
+    g_h2d_batch.h_mem[device] = g_h2d_batch.h_slot[device][0];
+    g_h2d_batch.d_mem[device] = g_h2d_batch.d_slot[device][0];
     return true;
 }
 
@@ -1203,9 +1230,33 @@ static void ggml_cuda_h2d_batch_flush_dev(int device) {
         (const char *) g_h2d_batch.d_mem[device] + GGML_CUDA_H2D_DESC_BYTES,
         n);
     CUDA_CHECK(cudaGetLastError());
-    CUDA_CHECK(cudaStreamSynchronize(st));
+    const int s = g_h2d_batch.slot[device];
+    if (ggml_cuda_h2d_async() && g_h2d_batch.ev[device][s]) {
+        CUDA_CHECK(cudaEventRecord(g_h2d_batch.ev[device][s], st));
+        g_h2d_batch.ev_used[device][s] = true;
+        g_h2d_batch.pending[device]    = g_h2d_batch.ev[device][s];
+        // the next slot, once the scatter that last read it is done (four flushes ago: long since, as a rule)
+        const int s1 = (s + 1) % GGML_CUDA_H2D_SLOTS;
+        if (g_h2d_batch.ev_used[device][s1]) {
+            CUDA_CHECK(cudaEventSynchronize(g_h2d_batch.ev[device][s1]));
+        }
+        g_h2d_batch.slot[device]  = s1;
+        g_h2d_batch.h_mem[device] = g_h2d_batch.h_slot[device][s1];
+        g_h2d_batch.d_mem[device] = g_h2d_batch.d_slot[device][s1];
+    } else {
+        CUDA_CHECK(cudaStreamSynchronize(st));
+    }
     g_h2d_batch.n_descs[device] = 0;
     g_h2d_batch.used[device] = 0;
+}
+
+// before work on the device's compute stream that may read inputs of this thread's last flush (a graph)
+static void ggml_cuda_h2d_wait_pending(ggml_backend_cuda_context * ctx) {
+    cudaEvent_t & ev = g_h2d_batch.pending[ctx->device];
+    if (ev) {
+        CUDA_CHECK(cudaStreamWaitEvent(ctx->stream(), ev, 0));
+        ev = nullptr;
+    }
 }
 
 void ggml_backend_cuda_h2d_batch_begin(void) {
@@ -4199,6 +4250,7 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
     ggml_cuda_set_device(cuda_ctx->device);
+    ggml_cuda_h2d_wait_pending(cuda_ctx);
 #if defined(GGML_USE_HIP)
     if (cuda_ctx->split_wait_queued &&
         ggml_cuda_host_copy_by_kernel(data, (const char *) tensor->data + offset, size, true, cuda_ctx->stream())) {
@@ -4276,6 +4328,12 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const 
 static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_backend_t backend_dst, const ggml_tensor * src, ggml_tensor * dst) {
     ggml_backend_buffer_t buf_src = src->view_src ? src->view_src->buffer : src->buffer;
     ggml_backend_buffer_t buf_dst = dst->view_src ? dst->view_src->buffer : dst->buffer;
+    if (ggml_backend_is_cuda(backend_src)) {
+        ggml_cuda_h2d_wait_pending((ggml_backend_cuda_context *) backend_src->context);
+    }
+    if (ggml_backend_is_cuda(backend_dst)) {
+        ggml_cuda_h2d_wait_pending((ggml_backend_cuda_context *) backend_dst->context);
+    }
 
     // pinned host -> device: queue the DMA on the destination stream instead of a synchronous
     // set_tensor. The scheduler only lets a host backend write into its buffer again after it
@@ -9072,6 +9130,8 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
     ggml_cuda_set_device(cuda_ctx->device);
+    // the inputs' scatter (GGML_CUDA_H2D_ASYNC), before anything of this graph is queued or captured
+    ggml_cuda_h2d_wait_pending(cuda_ctx);
 
     // the q8_1 reuse buffer (ggml_cuda_q8_1_reuse): allocated here, never inside a graph capture;
     // 1 MiB holds the activations of up to 64 rows of 10240 (larger ones are not reused)
