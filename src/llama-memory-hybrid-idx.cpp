@@ -110,17 +110,27 @@ void llama_memory_hybrid_idx::sync_device(ggml_backend_sched_t sched) {
     static const bool t_on = getenv("LLAMA_UBATCH_TIMING_1") && atoi(getenv("LLAMA_UBATCH_TIMING_1")) != 0;
     static long long t_n = 0, t_async = 0, t_sync = 0, t_none = 0, t_bytes = 0;
     static double t_us = 0.0;
+    static long long b_n[4] = {}; static double b_us[4] = {};   // by size: <= 256 B, <= 4 KiB, <= 64 KiB, more
+    static size_t t_size = 0;
     const int64_t t0 = t_on ? ggml_time_us() : 0;
     int path = 0;
     struct t_guard {
         bool on; int64_t t0; int & path;
         ~t_guard() {
             if (!on) return;
-            t_us += (ggml_time_us() - t0);
+            const double dt = (double) (ggml_time_us() - t0);
+            t_us += dt;
             (path == 1 ? t_async : path == 2 ? t_sync : t_none)++;
+            if (path) {
+                const int b = t_size <= 256 ? 0 : t_size <= 4096 ? 1 : t_size <= 65536 ? 2 : 3;
+                b_n[b]++; b_us[b] += dt;
+            }
             if (++t_n % 1000 == 0) {
                 fprintf(stderr, "sync_device: %lld calls, mean %.1f us, async %lld, sync %lld, nothing %lld, bytes %lld\n",
                         t_n, t_us / 1000.0, t_async, t_sync, t_none, t_bytes);
+                fprintf(stderr, "sync_device sizes: <=256B %lld (%.1f us), <=4K %lld (%.1f us), <=64K %lld (%.1f us), more %lld (%.1f us)\n",
+                        b_n[0], b_n[0] ? b_us[0] / b_n[0] : 0.0, b_n[1], b_n[1] ? b_us[1] / b_n[1] : 0.0,
+                        b_n[2], b_n[2] ? b_us[2] / b_n[2] : 0.0, b_n[3], b_n[3] ? b_us[3] / b_n[3] : 0.0);
                 t_us = 0.0;
             }
         }
@@ -147,6 +157,7 @@ void llama_memory_hybrid_idx::sync_device(ggml_backend_sched_t sched) {
         }
     }
     t_bytes += (long long) size;
+    t_size = size;
     if (backend) {
         path = 1;
         ggml_backend_tensor_set_async(backend, cell_pos_dev, cell_pos_stage + lo, offs, size);

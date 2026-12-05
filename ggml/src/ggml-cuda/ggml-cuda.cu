@@ -4217,6 +4217,72 @@ static bool ggml_cuda_set_small_on() {
     static const bool on = getenv("GGML_CUDA_SET_SMALL") && atoi(getenv("GGML_CUDA_SET_SMALL")) != 0;
     return on;
 }
+// up to GGML_CUDA_SET_RING_MAX bytes: through a ring of pinned, mapped slots read by a copy kernel on the compute stream
+// (the slot's event, recorded after the kernel, guards its reuse: eight copies ago, done as a rule)
+#define GGML_CUDA_SET_RING_MAX   (64u << 10)
+#define GGML_CUDA_SET_RING_SLOTS 8
+struct ggml_cuda_set_ring {
+    void *      h[GGML_CUDA_SET_RING_SLOTS] = {};
+    void *      d[GGML_CUDA_SET_RING_SLOTS] = {};
+    cudaEvent_t ev[GGML_CUDA_SET_RING_SLOTS] = {};
+    bool        used[GGML_CUDA_SET_RING_SLOTS] = {};
+    int         next = 0;
+    bool        ready = false, failed = false;
+};
+static ggml_cuda_set_ring g_set_ring[GGML_CUDA_MAX_DEVICES];
+static std::mutex g_set_ring_mu;
+static __global__ void k_ggml_cuda_set_ring_copy(const uint4 * __restrict__ src, uint4 * __restrict__ dst, int n16,
+                                                 const uint8_t * __restrict__ src_b, uint8_t * __restrict__ dst_b, int n) {
+    const int stride = gridDim.x * blockDim.x;
+    const int i0 = blockIdx.x * blockDim.x + threadIdx.x;
+    if (n16 > 0) {
+        for (int i = i0; i < n16; i += stride) {
+            dst[i] = src[i];
+        }
+        for (int i = n16 * 16 + i0; i < n; i += stride) {
+            dst_b[i] = src_b[i];
+        }
+    } else {
+        for (int i = i0; i < n; i += stride) {
+            dst_b[i] = src_b[i];
+        }
+    }
+}
+// false: not taken (the caller copies another way)
+static bool ggml_cuda_set_by_ring(int device, cudaStream_t stream, void * dst, const void * data, size_t size) {
+    std::lock_guard<std::mutex> lock(g_set_ring_mu);
+    ggml_cuda_set_ring & r = g_set_ring[device];
+    if (r.failed) {
+        return false;
+    }
+    if (!r.ready) {
+        for (int k = 0; k < GGML_CUDA_SET_RING_SLOTS; k++) {
+            if (cudaHostAlloc(&r.h[k], GGML_CUDA_SET_RING_MAX, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+                cudaHostGetDevicePointer(&r.d[k], r.h[k], 0) != cudaSuccess ||
+                cudaEventCreateWithFlags(&r.ev[k], cudaEventDisableTiming) != cudaSuccess) {
+                (void) cudaGetLastError();
+                r.failed = true;
+                return false;
+            }
+        }
+        r.ready = true;
+    }
+    const int k = r.next;
+    r.next = (k + 1) % GGML_CUDA_SET_RING_SLOTS;
+    if (r.used[k]) {
+        CUDA_CHECK(cudaEventSynchronize(r.ev[k]));
+    }
+    memcpy(r.h[k], data, size);
+    const bool al = ((uintptr_t) dst & 15) == 0;
+    const int n16 = al ? (int) (size / 16) : 0;
+    const int blocks = (int) std::min<size_t>(32, (size + 4095) / 4096);
+    k_ggml_cuda_set_ring_copy<<<blocks, 256, 0, stream>>>((const uint4 *) r.d[k], (uint4 *) dst, n16,
+                                                          (const uint8_t *) r.d[k], (uint8_t *) dst, (int) size);
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaEventRecord(r.ev[k], stream));
+    r.used[k] = true;
+    return true;
+}
 
 static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
@@ -4230,15 +4296,20 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
         return;
     }
 
-    if (size > 0 && size <= GGML_CUDA_SET_SMALL_MAX && ggml_cuda_set_small_on()) {
+    if (size > 0 && size <= GGML_CUDA_SET_RING_MAX && ggml_cuda_set_small_on()) {
         cudaStreamCaptureStatus cs0 = cudaStreamCaptureStatusNone;
         ggml_cuda_set_device(cuda_ctx->device);
         if (cudaStreamIsCapturing(cuda_ctx->stream(), &cs0) == cudaSuccess && cs0 == cudaStreamCaptureStatusNone) {
-            ggml_cuda_set_small_payload p;
-            memcpy(p.b, data, size);
-            k_ggml_cuda_set_small<<<1, 64, 0, cuda_ctx->stream()>>>((uint8_t *) tensor->data + offset, p, (int) size);
-            CUDA_CHECK(cudaGetLastError());
-            return;
+            if (size <= GGML_CUDA_SET_SMALL_MAX) {
+                ggml_cuda_set_small_payload p;
+                memcpy(p.b, data, size);
+                k_ggml_cuda_set_small<<<1, 64, 0, cuda_ctx->stream()>>>((uint8_t *) tensor->data + offset, p, (int) size);
+                CUDA_CHECK(cudaGetLastError());
+                return;
+            }
+            if (ggml_cuda_set_by_ring(cuda_ctx->device, cuda_ctx->stream(), (char *) tensor->data + offset, data, size)) {
+                return;
+            }
         }
         (void) cudaGetLastError();
     }
