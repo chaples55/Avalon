@@ -8281,6 +8281,10 @@ struct moe_hosted_state {
     std::atomic<bool> gpu_fast_active{false};
     uint64_t fast_layers = 0;
     uint64_t slow_layers = 0;
+    // GGML_CUDA_MOE_GPU_FAST_STATS: the slow layers of fast passes, by CPU rows the plan found (0: the shadow table was
+    // stale, every row resident by now; 1; 2-3; 4+) and by tokens (1; 2-5; 6+)
+    uint64_t slow_cpu[4] = {0, 0, 0, 0};
+    uint64_t slow_tok[3] = {0, 0, 0};
     uint64_t sync_calls = 0;
     uint64_t sync_layers = 0;
     bool fast_logged = false;
@@ -8295,6 +8299,10 @@ struct moe_hosted_state {
 #define MOE_GPU_FAST_MAX_ROWS 128
 static bool moe_gpu_fast_on() {
     static const bool on = !getenv("GGML_CUDA_MOE_GPU_FAST") || atoi(getenv("GGML_CUDA_MOE_GPU_FAST")) != 0;
+    return on;
+}
+static bool moe_gpu_fast_stats_on() {
+    static const bool on = getenv("GGML_CUDA_MOE_GPU_FAST_STATS") && atoi(getenv("GGML_CUDA_MOE_GPU_FAST_STATS")) != 0;
     return on;
 }
 struct moe_shadow_sync_batch {
@@ -10377,6 +10385,11 @@ static int moe_hosted_plan(moe_hosted_state & st, moe_hosted_layer & layer, cons
                 cpu_rows[n_cpu++] = row;
             }
         }
+        if (fast_pass && moe_gpu_fast_stats_on()) {
+            st.slow_cpu[n_cpu <= 0 ? 0 : n_cpu == 1 ? 1 : n_cpu <= 3 ? 2 : 3]++;
+            const int n_tok = layer.n_used > 0 ? rows / layer.n_used : 1;
+            st.slow_tok[n_tok <= 1 ? 0 : n_tok <= 5 ? 1 : 2]++;
+        }
         moe_hosted_state::plan_tail & tl = st.tail;
         tl.pending = true;
         tl.defer = defer;
@@ -12001,10 +12014,14 @@ static void moe_hosted_finish_fast_pass(moe_hosted_state & st) {
     }
     static const bool fast_stats = getenv("GGML_CUDA_MOE_GPU_FAST_STATS") && atoi(getenv("GGML_CUDA_MOE_GPU_FAST_STATS")) != 0;
     if (fast_stats && st.fast_layers + st.slow_layers > 0 && ((st.fast_layers + st.slow_layers) % 5000) < 48) {
-        fprintf(stderr, "[moe-cache] CUDA%d gpu-fast stats: fast=%llu slow=%llu (%.1f%%) syncs=%llu (%llu dirty)\n",
+        fprintf(stderr, "[moe-cache] CUDA%d gpu-fast stats: fast=%llu slow=%llu (%.1f%%) syncs=%llu (%llu dirty)"
+                " slow-by-cpu-rows 0(stale)=%llu 1=%llu 2-3=%llu 4+=%llu slow-by-tokens 1=%llu 2-5=%llu 6+=%llu\n",
                 device.physical, (unsigned long long) st.fast_layers, (unsigned long long) st.slow_layers,
                 100.0 * st.fast_layers / (double) (st.fast_layers + st.slow_layers),
-                (unsigned long long) st.sync_calls, (unsigned long long) st.sync_layers);
+                (unsigned long long) st.sync_calls, (unsigned long long) st.sync_layers,
+                (unsigned long long) st.slow_cpu[0], (unsigned long long) st.slow_cpu[1], (unsigned long long) st.slow_cpu[2],
+                (unsigned long long) st.slow_cpu[3], (unsigned long long) st.slow_tok[0], (unsigned long long) st.slow_tok[1],
+                (unsigned long long) st.slow_tok[2]);
     }
 }
 
