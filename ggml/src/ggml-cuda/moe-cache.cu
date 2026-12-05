@@ -11903,6 +11903,71 @@ static void moe_hosted_server_loop() {
     }
 }
 
+// GGML_CUDA_MOE_FINISH_ASYNC (plan 2P.6, default on): a fast pass's cache accounting (the LRU and frequency updates of
+// its hits, ~50 rows x 48 layers, and the admissions deferred during it) by a worker thread instead of the thread that
+// waited for the graph: measured 113-116 us per pass on each rank's thread (GGML_CUDA_MOE_GPU_FAST_STATS), on the
+// step's critical path. prepare_graph waits for the state's job before it reads the cache (it clears the deferred list).
+struct moe_fin_job {
+    moe_hosted_state * st = nullptr;
+    std::vector<moe_hosted_layer *> layers;   // the layers with hits
+    std::vector<int32_t> rows;                // their rows
+    std::vector<int32_t> ids;                 // the rows' experts, layer after layer
+};
+static void moe_hosted_apply_hits(const moe_fin_job & job);
+static void moe_hosted_finish_stats(moe_hosted_state & st);
+
+static bool moe_finish_async_on() {
+    static const bool on = !getenv("GGML_CUDA_MOE_FINISH_ASYNC") || atoi(getenv("GGML_CUDA_MOE_FINISH_ASYNC")) != 0;
+    return on;
+}
+static std::mutex              g_fin_mu;
+static std::condition_variable g_fin_cv;
+// never freed: the worker is detached and may outlive static destruction at exit
+static std::deque<moe_fin_job> & moe_fin_queue() {
+    static auto * q = new std::deque<moe_fin_job>();
+    return *q;
+}
+static std::unordered_map<const moe_hosted_state *, int> & moe_fin_pending() {
+    static auto * m = new std::unordered_map<const moe_hosted_state *, int>();
+    return *m;
+}
+
+static void moe_fin_loop() {
+    std::unique_lock<std::mutex> lock(g_fin_mu);
+    for (;;) {
+        g_fin_cv.wait(lock, [] { return !moe_fin_queue().empty(); });
+        moe_fin_job job = std::move(moe_fin_queue().front());
+        moe_fin_queue().pop_front();
+        lock.unlock();
+        moe_hosted_apply_hits(job);
+        lock.lock();
+        if (--moe_fin_pending()[job.st] <= 0) {
+            moe_fin_pending().erase(job.st);
+        }
+        g_fin_cv.notify_all();
+    }
+}
+
+static void moe_fin_enqueue(moe_fin_job && job) {
+    static std::once_flag started;
+    std::call_once(started, [] { std::thread(moe_fin_loop).detach(); });
+    {
+        std::lock_guard<std::mutex> lock(g_fin_mu);
+        moe_fin_pending()[job.st]++;
+        moe_fin_queue().push_back(std::move(job));
+    }
+    g_fin_cv.notify_all();
+}
+
+// the state's queued accounting done (st null: every state's)
+static void moe_fin_wait(const moe_hosted_state * st) {
+    if (!moe_finish_async_on()) {
+        return;
+    }
+    std::unique_lock<std::mutex> lock(g_fin_mu);
+    g_fin_cv.wait(lock, [&] { return st ? moe_fin_pending().count(st) == 0 : moe_fin_pending().empty(); });
+}
+
 static void moe_hosted_finish_fast_pass(moe_hosted_state & st) {
     if (!st.gpu_fast_active.exchange(false, std::memory_order_acq_rel)) {
         return;
@@ -11918,21 +11983,15 @@ static void moe_hosted_finish_fast_pass(moe_hosted_state & st) {
         }
     } fin_t{ st, tf0 };
     st.nosplit_pass.store(false, std::memory_order_release);
-    std::vector<moe_hosted_layer *> layers;
+    // the pass's hits, copied out of the mapped rows (the next pass writes them again); counted here, accounted to the
+    // cache (LRU, frequencies, deferred admissions) here or by the finish worker (GGML_CUDA_MOE_FINISH_ASYNC)
+    moe_fin_job job;
+    job.st = &st;
     {
         std::lock_guard<std::mutex> lock(st.mu);
-        layers.reserve(st.layers.size());
+        job.layers.reserve(st.layers.size());
         for (const auto & lp : st.layers) {
-            layers.push_back(lp.get());
-        }
-    }
-    moe_cache_session & session = *st.session;
-    moe_cache_device & device = *st.device;
-    bool wake_worker = false;
-    {
-        std::lock_guard<std::mutex> lock(session.mu);
-        const bool tp_split = moe_tp_expert_split();
-        for (moe_hosted_layer * layer : layers) {
+            moe_hosted_layer * layer = lp.get();
             if (!layer || !layer->h_hit_ids) {
                 continue;
             }
@@ -11941,6 +12000,35 @@ static void moe_hosted_finish_fast_pass(moe_hosted_state & st) {
                 continue;
             }
             st.fast_layers++;
+            job.layers.push_back(layer);
+            job.rows.push_back(rows);
+            job.ids.insert(job.ids.end(), layer->h_hit_ids + 1, layer->h_hit_ids + 1 + rows);
+        }
+    }
+    if (moe_finish_async_on()) {
+        moe_fin_enqueue(std::move(job));
+    } else {
+        moe_hosted_apply_hits(job);
+    }
+    moe_hosted_finish_stats(st);
+}
+
+// the cache's accounting of a fast pass's hits (moe_hosted_finish_fast_pass): LRU order, frequencies and the admissions
+// deferred during the pass
+static void moe_hosted_apply_hits(const moe_fin_job & job) {
+    moe_hosted_state & st = *job.st;
+    moe_cache_session & session = *st.session;
+    moe_cache_device & device = *st.device;
+    bool wake_worker = false;
+    {
+        std::lock_guard<std::mutex> lock(session.mu);
+        const bool tp_split = moe_tp_expert_split();
+        size_t id_off = 0;
+        for (size_t li = 0; li < job.layers.size(); li++) {
+            moe_hosted_layer * layer = job.layers[li];
+            const int32_t rows = job.rows[li];
+            const int32_t * hit_ids = job.ids.data() + id_off;
+            id_off += rows;
             moe_cache_pool * pool = nullptr;
             if (!session.stopping && !session.dormant && !device.dead.load() &&
                 layer->pool_index >= 0 && layer->pool_index < (int) device.pools.size()) {
@@ -11960,7 +12048,7 @@ static void moe_hosted_finish_fast_pass(moe_hosted_state & st) {
                 }
             }
             for (int r = 0; r < rows; r++) {
-                const int32_t expert = layer->h_hit_ids[1 + r];
+                const int32_t expert = hit_ids[r];
                 if (!pool || expert < 0 || expert >= layer->n_expert) {
                     continue;
                 }
@@ -12016,6 +12104,11 @@ static void moe_hosted_finish_fast_pass(moe_hosted_state & st) {
     if (wake_worker) {
         session.cv.notify_all();
     }
+}
+
+// the split-adapt EMA and the GPU_FAST_STATS lines of a finished fast pass (on the caller's thread: counts only)
+static void moe_hosted_finish_stats(moe_hosted_state & st) {
+    moe_cache_device & device = *st.device;
     {
         static const bool adapt = !getenv("GGML_CUDA_MOE_SPLIT_ADAPT") || atoi(getenv("GGML_CUDA_MOE_SPLIT_ADAPT")) != 0;
         const uint64_t df = st.fast_layers - st.ema_fast0, ds = st.slow_layers - st.ema_slow0;
@@ -12088,6 +12181,7 @@ void ggml_cuda_moe_hosted_prepare_graph(int device, void * stream_ptr, bool nosp
     if (!st || !st->session || !st->device) {
         return;
     }
+    moe_fin_wait(st);   // the last pass's accounting (it admits the deferred experts this function clears)
     if (moe_gpu_fast_stats_on()) {
         st->g_fast++;
         st->g_nosplit += nosplit ? 1 : 0;
@@ -12643,6 +12737,7 @@ static void moe_hosted_shutdown(moe_cache_session * session) {
         if (!st) {
             continue;
         }
+        moe_fin_wait(st.get());
         if (st->server.joinable()) {
             {
                 std::lock_guard<std::mutex> lock(st->server_mu);
