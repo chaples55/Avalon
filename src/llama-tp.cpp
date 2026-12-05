@@ -603,6 +603,7 @@ extern "C" const llama_model_tensor_buft_override * llama_tp_buft_overrides(void
     if (g_tp_overrides) {
         g_tp_merged_overrides.clear();
         bool has_output = false;
+        bool has_exps   = false;
         for (const auto * p = g_tp_overrides; p && p->pattern; ++p) {
             if (vsplit && strstr(p->pattern, "output") != nullptr) {
                 continue;
@@ -610,6 +611,19 @@ extern "C" const llama_model_tensor_buft_override * llama_tp_buft_overrides(void
             g_tp_merged_overrides.push_back(*p);
             if (strstr(p->pattern, "output") != nullptr) {
                 has_output = true;
+            }
+            if (strstr(p->pattern, "_exps") != nullptr && p->buft == g_tp_cpu_buft) {
+                has_exps = true;
+            }
+        }
+        // rank 1 points its routed experts at rank 0's host copies (post_load): they must be host tensors here too, also
+        // when rank 0's list has no expert pattern (fit left none, e.g. while the last engine's VRAM was still being
+        // released: rank 1 then tried to put all 53 GB of experts on its GPU and the load failed)
+        if (!has_exps) {
+            for (const auto & o : g_tp_def_overrides) {
+                if (o.pattern && strstr(o.pattern, "_exps") != nullptr) {
+                    g_tp_merged_overrides.push_back({ o.pattern, g_tp_cpu_buft });
+                }
             }
         }
         if (!has_output && !vsplit) {
