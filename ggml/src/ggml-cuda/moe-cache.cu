@@ -8739,6 +8739,166 @@ static __global__ void k_pregate_topk(const float * logits, int n_expert, int n_
     }
 }
 
+// DIAGNOSTIC (GGML_CUDA_MOE_ROUTE_TRACE=<path>, Tier 3.4 study): per hosted layer of up to MOE_RT_TOK tokens whose top-k the
+// entry kernel computed, each token's MOE_RT_M best experts (ids, router logits) and their state in the fast path's
+// table (0 missed, 1 another rank's, 2 resident, 3 no table), into a pinned ring at the layer's publication number; a
+// host thread appends the complete records to <path>.<device>.<n>. Record: 16-byte header (magic, publication, slot,
+// layer, tokens, M, top-k, flags: 1 = the fast path took the layer), then per token 24 ids (u16), 24 logits (f16),
+// 24 states (2 bits each), a marker byte.
+#define MOE_RT_M     24
+#define MOE_RT_TOK   6
+#define MOE_RT_TOKB  104
+#define MOE_RT_REC   (16 + MOE_RT_TOK * MOE_RT_TOKB)
+#define MOE_RT_CAP   200000u
+#define MOE_RT_MAGIC 0x43525452u
+static __global__ void k_moe_route_trace(const float * logits, int n_expert, int n_tokens, int n_used, const uint64_t * d_exp_addr,
+                                         const uint32_t * d_seq, const uint32_t * d_expect, uint8_t * ring, int slot, int layer_number) {
+    const int t = blockIdx.x;
+    const int e = threadIdx.x;
+    const uint32_t pub = d_seq[2];
+    if (pub >= MOE_RT_CAP) {
+        return;
+    }
+    uint8_t * rec = ring + (size_t) pub * MOE_RT_REC;
+    uint8_t * tok = rec + 16 + t * MOE_RT_TOKB;
+    float v = e < n_expert ? logits[(size_t) t * n_expert + e] : -INFINITY;
+    __shared__ float wv[32];
+    __shared__ int   wi[32];
+    __shared__ int   sel[MOE_RT_M];
+    __shared__ float selv[MOE_RT_M];
+    __shared__ uint8_t st[MOE_RT_M];
+    const int lane = threadIdx.x % warpSize, warp = threadIdx.x / warpSize, nwarps = blockDim.x / warpSize;
+    for (int j = 0; j < MOE_RT_M; j++) {
+        float bv = v; int bi = e;
+        for (int off = warpSize / 2; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffff, bv, off, warpSize);
+            const int   oi = __shfl_xor_sync(0xffffffff, bi, off, warpSize);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if (lane == 0) { wv[warp] = bv; wi[warp] = bi; }
+        __syncthreads();
+        if (warp == 0) {
+            bv = lane < nwarps ? wv[lane] : -INFINITY; bi = lane < nwarps ? wi[lane] : -1;
+            for (int off = warpSize / 2; off > 0; off >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffff, bv, off, warpSize);
+                const int   oi = __shfl_xor_sync(0xffffffff, bi, off, warpSize);
+                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+            }
+            if (lane == 0) { wi[0] = bi; sel[j] = bi; selv[j] = bv; }
+        }
+        __syncthreads();
+        if (e == wi[0]) { v = -INFINITY; }
+        __syncthreads();
+    }
+    if (threadIdx.x < MOE_RT_M) {
+        const int j = threadIdx.x;
+        const int id = sel[j];
+        ((uint16_t *) tok)[j] = (uint16_t) id;
+        ((half *) (tok + 48))[j] = __float2half(fmaxf(-60000.0f, fminf(60000.0f, selv[j])));
+        uint8_t s = 3;
+        if (d_exp_addr) {
+            const uint64_t a = id >= 0 && id < n_expert ? d_exp_addr[id] : 0ULL;
+            s = a == 0ULL ? 0 : a == 1ULL ? 1 : 2;
+        }
+        st[j] = s;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        for (int b = 0; b < 6; b++) {
+            uint8_t x = 0;
+            for (int q = 0; q < 4; q++) {
+                x |= (uint8_t) (st[b * 4 + q] << (2 * q));
+            }
+            tok[96 + b] = x;
+        }
+        __threadfence_system();
+        tok[102] = 0xA5;
+        if (t == 0) {
+            ((uint32_t *) rec)[1] = pub;
+            ((int16_t *) rec)[4] = (int16_t) slot;
+            ((int16_t *) rec)[5] = (int16_t) layer_number;
+            rec[12] = (uint8_t) n_tokens;
+            rec[13] = (uint8_t) MOE_RT_M;
+            rec[14] = (uint8_t) n_used;
+            rec[15] = (uint8_t) (d_expect[3] != 0 ? 1 : 0);
+            __threadfence_system();
+            ((uint32_t *) rec)[0] = MOE_RT_MAGIC;
+        }
+        __threadfence_system();
+    }
+}
+
+static const char * moe_route_trace_path() {
+    static const char * p = getenv("GGML_CUDA_MOE_ROUTE_TRACE") && *getenv("GGML_CUDA_MOE_ROUTE_TRACE") ? getenv("GGML_CUDA_MOE_ROUTE_TRACE") : nullptr;
+    return p;
+}
+
+// the ring of one hosted state (its own publication numbers), and the thread that appends its complete records
+static uint8_t * moe_route_trace_ring(const void * owner, int device) {
+    static std::mutex mu;
+    static std::map<const void *, uint8_t *> rings;
+    static int n_rings = 0;
+    std::lock_guard<std::mutex> lock(mu);
+    auto it = rings.find(owner);
+    if (it != rings.end()) {
+        return it->second;
+    }
+    void * h = nullptr;
+    void * d = nullptr;
+    const size_t bytes = (size_t) MOE_RT_CAP * MOE_RT_REC;
+    if (cudaHostAlloc(&h, bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+        cudaHostGetDevicePointer(&d, h, 0) != cudaSuccess) {
+        (void) cudaGetLastError();
+        rings[owner] = nullptr;
+        return nullptr;
+    }
+    memset(h, 0, bytes);
+    rings[owner] = (uint8_t *) d;
+    const std::string path = std::string(moe_route_trace_path()) + "." + std::to_string(device) + "." + std::to_string(n_rings++);
+    std::thread([h, path] {
+        FILE * f = fopen(path.c_str(), "wb");
+        if (!f) {
+            return;
+        }
+        std::vector<uint8_t> done(MOE_RT_CAP, 0);
+        uint32_t lo = 0;
+        for (;;) {
+            std::this_thread::sleep_for(std::chrono::seconds(3));
+            bool hole = false;
+            for (uint32_t i = lo; i < MOE_RT_CAP; i++) {
+                if (done[i]) {
+                    continue;
+                }
+                const volatile uint8_t * r = (const volatile uint8_t *) h + (size_t) i * MOE_RT_REC;
+                if (*(const volatile uint32_t *) r != MOE_RT_MAGIC) {
+                    hole = true;
+                    continue;
+                }
+                const int nt = r[12];
+                bool ok = nt >= 1 && nt <= MOE_RT_TOK;
+                for (int t = 0; ok && t < nt; t++) {
+                    ok = r[16 + t * MOE_RT_TOKB + 102] == 0xA5;
+                }
+                if (!ok) {
+                    hole = true;
+                    continue;
+                }
+                uint8_t buf[MOE_RT_REC];
+                for (int k = 0; k < MOE_RT_REC; k++) {
+                    buf[k] = r[k];
+                }
+                fwrite(buf, MOE_RT_REC, 1, f);
+                done[i] = 1;
+                if (!hole) {
+                    lo = i + 1;
+                }
+            }
+            fflush(f);
+        }
+    }).detach();
+    return (uint8_t *) d;
+}
+
 // the MoE router computed by the hosted block's entry kernel (ggml_cuda_router_defer_ok): BF16 weights, ncols token
 // columns, a workgroup of 256 threads per row with mul_mat_vec_f's arithmetic (4 values per load), the top-k waiting
 // on done for all nrows rows
@@ -15143,6 +15303,15 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
                                               gpu_fast ? layer->d_exp_addr : nullptr, (int) layer->n_expert,
                                               layer->role_off[0], layer->role_off[1], layer->role_off[2],
                                               gpu_fast ? layer->m_hit_ids : nullptr);
+    // DIAGNOSTIC (GGML_CUDA_MOE_ROUTE_TRACE): the routing of this layer, after the entry kernel (its logits and top-k)
+    if (moe_route_trace_path() && tk && n_tokens <= MOE_RT_TOK && layer->n_expert == TOPK_MOE_HOSTED_N_EXPERT) {
+        uint8_t * ring = moe_route_trace_ring(st, st->device->physical);
+        if (ring) {
+            k_moe_route_trace<<<(unsigned) n_tokens, TOPK_MOE_HOSTED_N_EXPERT, 0, stream>>>(tp.logits, (int) layer->n_expert,
+                    (int) n_tokens, (int) n_used, gpu_fast ? layer->d_exp_addr : nullptr, st->d_seq, layer->d_expect, ring,
+                    (int) slot, layer->layer_number);
+        }
+    }
     // a block launched now (not recorded into a graph) waits for its mailbox: the server thread serves it
     if (!is_capturing) {
         {
