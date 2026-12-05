@@ -8285,6 +8285,8 @@ struct moe_hosted_state {
     // stale, every row resident by now; 1; 2-3; 4+) and by tokens (1; 2-5; 6+)
     uint64_t slow_cpu[4] = {0, 0, 0, 0};
     uint64_t slow_tok[3] = {0, 0, 0};
+    // STATS: host time of prepare_graph's wait for the cache worker (and how often it was over 20 us), of finish_fast_pass
+    uint64_t prep_n = 0, prep_wait_ns = 0, prep_waited = 0, fin_n = 0, fin_ns = 0;
     // GGML_CUDA_MOE_SPLIT_ADAPT_GUEST_FIX: the guest (MTP) layers planned during a fast pass, counted apart from slow_layers
     // (a guest layer is never fast: gpu_fast excludes it); STATS: the fast graphs launched, those of the NOSPLIT variant,
     // and those launched while every card's next variant was NOSPLIT
@@ -11905,6 +11907,16 @@ static void moe_hosted_finish_fast_pass(moe_hosted_state & st) {
     if (!st.gpu_fast_active.exchange(false, std::memory_order_acq_rel)) {
         return;
     }
+    const auto tf0 = std::chrono::steady_clock::now();
+    struct fin_timer {
+        moe_hosted_state & s; std::chrono::steady_clock::time_point t0;
+        ~fin_timer() {
+            if (moe_gpu_fast_stats_on()) {
+                s.fin_n++;
+                s.fin_ns += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+            }
+        }
+    } fin_t{ st, tf0 };
     st.nosplit_pass.store(false, std::memory_order_release);
     std::vector<moe_hosted_layer *> layers;
     {
@@ -12038,14 +12050,17 @@ static void moe_hosted_finish_fast_pass(moe_hosted_state & st) {
     if (fast_stats && st.fast_layers + st.slow_layers > 0 && ((st.fast_layers + st.slow_layers) % 5000) < 48) {
         fprintf(stderr, "[moe-cache] CUDA%d gpu-fast stats: fast=%llu slow=%llu (%.1f%%) syncs=%llu (%llu dirty)"
                 " slow-by-cpu-rows 0(stale)=%llu 1=%llu 2-3=%llu 4+=%llu slow-by-tokens 1=%llu 2-5=%llu 6+=%llu"
-                " guest=%llu graphs fast=%llu nosplit=%llu all-cards-nosplit=%llu ema=%.3f\n",
+                " guest=%llu graphs fast=%llu nosplit=%llu all-cards-nosplit=%llu ema=%.3f"
+                " prep-wait %.1f us/graph (%llu of %llu over 20 us) finish %.1f us/pass\n",
                 device.physical, (unsigned long long) st.fast_layers, (unsigned long long) st.slow_layers,
                 100.0 * st.fast_layers / (double) (st.fast_layers + st.slow_layers),
                 (unsigned long long) st.sync_calls, (unsigned long long) st.sync_layers,
                 (unsigned long long) st.slow_cpu[0], (unsigned long long) st.slow_cpu[1], (unsigned long long) st.slow_cpu[2],
                 (unsigned long long) st.slow_cpu[3], (unsigned long long) st.slow_tok[0], (unsigned long long) st.slow_tok[1],
                 (unsigned long long) st.slow_tok[2], (unsigned long long) st.guest_layers, (unsigned long long) st.g_fast,
-                (unsigned long long) st.g_nosplit, (unsigned long long) st.g_all_nosplit, st.fast_ema);
+                (unsigned long long) st.g_nosplit, (unsigned long long) st.g_all_nosplit, st.fast_ema,
+                st.prep_n ? st.prep_wait_ns / 1000.0 / st.prep_n : 0.0, (unsigned long long) st.prep_waited,
+                (unsigned long long) st.prep_n, st.fin_n ? st.fin_ns / 1000.0 / st.fin_n : 0.0);
     }
 }
 
@@ -12102,11 +12117,18 @@ void ggml_cuda_moe_hosted_prepare_graph(int device, void * stream_ptr, bool nosp
             moe_arena_restore_start_locked(session, dev);
         }
         if (session.config.defer) {
+            const auto tw0 = std::chrono::steady_clock::now();
             session.idle_cv.wait(lock, [&] {
                 return ((!dev.inflight || dev.inflight_rewarm) &&
                         std::all_of(dev.queue.begin(), dev.queue.end(), [](const moe_cache_job & j) { return j.rewarm; })) ||
                     session.stopping || dev.dead.load();
             });
+            if (moe_gpu_fast_stats_on()) {
+                const uint64_t ns = (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - tw0).count();
+                st->prep_n++;
+                st->prep_wait_ns += ns;
+                st->prep_waited += ns > 20000 ? 1 : 0;
+            }
         }
         dev.deferred.clear();
         uint64_t cur_ver = 0;

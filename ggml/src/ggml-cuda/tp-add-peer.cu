@@ -999,11 +999,13 @@ void ggml_cuda_op_tp_add_peer(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     // All Tensile/rocBLAS modules were pre-loaded during the eager warmup pass.
     if ((is_capturing || force_spin) && n_tokens <= 32 && n_tokens <= (int) g_tp_n_max) {
         static const bool one_blk = !getenv("GGML_TP_SPIN_1BLK") || atoi(getenv("GGML_TP_SPIN_1BLK")) != 0;
+        // GGML_TP_SPIN_CAP_MS (diagnostic): the cap of a GPU-side wait (15 s), raised to keep a hang in place for a debugger
+        static const uint64_t spin_cap_ms = getenv("GGML_TP_SPIN_CAP_MS") ? (uint64_t) atoll(getenv("GGML_TP_SPIN_CAP_MS")) : 15000ull;
 #if defined(GGML_USE_HIP)
         // 100 MHz clock on gfx1100; cap spin wait at min(timeout_ms, 15000 ms) so hangs abort cleanly
-        const uint64_t wait_ticks = std::min<uint64_t>(timeout_ms, 15000ull) * 100000ull;
+        const uint64_t wait_ticks = std::min<uint64_t>(timeout_ms, spin_cap_ms) * 100000ull;
 #else
-        const uint64_t wait_ticks = std::min<uint64_t>(timeout_ms, 15000ull) * 1000000ull;
+        const uint64_t wait_ticks = std::min<uint64_t>(timeout_ms, spin_cap_ms) * 1000000ull;
 #endif
         const int n_tot = n_tokens * n_embd;
         const int max_chunks_1blk = use_fp16 ? ((n_tot / 8 + 1023) / 1024) : ((n_tot / 4 + 1023) / 1024);
