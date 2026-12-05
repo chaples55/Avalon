@@ -158,9 +158,27 @@ void llama_memory_hybrid_idx::sync_device(ggml_backend_sched_t sched) {
     }
     t_bytes += (long long) size;
     t_size = size;
+    static double s_pre = 0.0, s_set = 0.0;
+    static long long s_n = 0;
+    if (t_on && backend) {
+        static bool said = false;
+        if (!said) {
+            said = true;
+            fprintf(stderr, "sync_device: backend %s, %d backends in the scheduler\n", ggml_backend_name(backend), ggml_backend_sched_get_n_backends(sched));
+        }
+    }
+    const int64_t s1 = t_on ? ggml_time_us() : 0;
     if (backend) {
         path = 1;
         ggml_backend_tensor_set_async(backend, cell_pos_dev, cell_pos_stage + lo, offs, size);
+        if (t_on) {
+            const int64_t s2 = ggml_time_us();
+            s_pre += s1 - t0; s_set += s2 - s1;
+            if (++s_n % 1000 == 0) {
+                fprintf(stderr, "sync_device split (mean of 1000, us): before the set %.1f, the set %.1f\n", s_pre / 1000, s_set / 1000);
+                s_pre = s_set = 0.0;
+            }
+        }
     } else {
         path = 2;
         ggml_backend_tensor_set(cell_pos_dev, cell_pos_stage + lo, offs, size);

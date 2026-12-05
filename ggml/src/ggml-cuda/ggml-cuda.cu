@@ -4143,7 +4143,11 @@ static bool ggml_cuda_pinned_overruns(const void * src, size_t len) {
     auto it = g_pinned_ranges.upper_bound(p);
     if (it != g_pinned_ranges.begin()) {
         --it;
-        if (p + len > it->first + it->second) {
+        // a source that starts inside the registration and runs past its end; one past the end of the registration
+        // below it (another pinned buffer, the indexer's cell positions) does not cross it (it took the synchronous
+        // bounce copy: ~85 us before every decode graph)
+        const uintptr_t end = it->first + it->second;
+        if (p < end && p + len > end) {
             return true;
         }
     }
@@ -4290,21 +4294,39 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
+    // DIAGNOSTIC (GGML_CUDA_SET_TIMING=1): the host time of the small-set path's stages, every 2000 sets of <= 256 bytes
+    static const bool st_on = getenv("GGML_CUDA_SET_TIMING") && atoi(getenv("GGML_CUDA_SET_TIMING")) != 0;
+    const bool st_t = st_on && size <= GGML_CUDA_SET_SMALL_MAX;
+    static double st_acc[4] = {};
+    static long long st_n = 0;
+    const int64_t st0 = st_t ? ggml_time_us() : 0;
     // plan phase 3 step 1: narrow bounce guard (see the registry above)
     if (ggml_cuda_pinned_overruns(data, size)) {
         ggml_cuda_bounce_pinned_copy(cuda_ctx, (char *) tensor->data + offset, 0, (const char *) data, 0, size, 1, size);
         return;
     }
+    const int64_t st1 = st_t ? ggml_time_us() : 0;
 
     if (size > 0 && size <= GGML_CUDA_SET_RING_MAX && ggml_cuda_set_small_on()) {
         cudaStreamCaptureStatus cs0 = cudaStreamCaptureStatusNone;
         ggml_cuda_set_device(cuda_ctx->device);
+        const int64_t st2 = st_t ? ggml_time_us() : 0;
         if (cudaStreamIsCapturing(cuda_ctx->stream(), &cs0) == cudaSuccess && cs0 == cudaStreamCaptureStatusNone) {
             if (size <= GGML_CUDA_SET_SMALL_MAX) {
+                const int64_t st3 = st_t ? ggml_time_us() : 0;
                 ggml_cuda_set_small_payload p;
                 memcpy(p.b, data, size);
                 k_ggml_cuda_set_small<<<1, 64, 0, cuda_ctx->stream()>>>((uint8_t *) tensor->data + offset, p, (int) size);
                 CUDA_CHECK(cudaGetLastError());
+                if (st_t) {
+                    const int64_t st4 = ggml_time_us();
+                    st_acc[0] += st1 - st0; st_acc[1] += st2 - st1; st_acc[2] += st3 - st2; st_acc[3] += st4 - st3;
+                    if (++st_n % 2000 == 0) {
+                        fprintf(stderr, "set_small timing (mean of 2000, us): overrun check %.1f, set device %.1f, capture check %.1f, launch %.1f\n",
+                                st_acc[0] / 2000, st_acc[1] / 2000, st_acc[2] / 2000, st_acc[3] / 2000);
+                        st_acc[0] = st_acc[1] = st_acc[2] = st_acc[3] = 0;
+                    }
+                }
                 return;
             }
             if (ggml_cuda_set_by_ring(cuda_ctx->device, cuda_ctx->stream(), (char *) tensor->data + offset, data, size)) {
