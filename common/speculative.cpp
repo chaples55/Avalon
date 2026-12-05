@@ -2316,11 +2316,21 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 llama_set_nextn_layer_offset(ctx_dft, i);
             }
 
+            // LLAMA_MTP_PASS_TIME=1 (diagnostic): host time of a draft pass split into the launch (llama_process), the wait
+            // for the device plus the sampling (the first read of the outputs synchronizes), and the rest
+            static const bool pass_time = getenv("LLAMA_MTP_PASS_TIME") && atoi(getenv("LLAMA_MTP_PASS_TIME")) != 0;
+            const int64_t pt0 = pass_time ? ggml_time_us() : 0;
+
             int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
             if (ret != 0) {
                 SPC_ERR("llama_process[%d] returned %d\n", i, ret);
                 break;
             }
+            const int64_t pt1 = pass_time ? ggml_time_us() : 0;
+            if (pass_time) {
+                llama_synchronize(ctx_dft);
+            }
+            const int64_t pt2 = pass_time ? ggml_time_us() : 0;
 
             if (i == 0) {
                 for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
@@ -2329,6 +2339,24 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     }
                 }
             }
+            struct pass_time_scope {
+                bool on; int64_t t0, t1, t2; int first;
+                ~pass_time_scope() {
+                    if (!on) {
+                        return;
+                    }
+                    static int64_t a_launch = 0, a_wait = 0, a_rest = 0, a_first = 0, n = 0, n_first = 0;
+                    const int64_t t3 = ggml_time_us();
+                    a_launch += t1 - t0; a_wait += t2 - t1; a_rest += t3 - t2; n++;
+                    if (first) { a_first += t3 - t0; n_first++; }
+                    if (n % 1000 == 0) {
+                        LOG_INF("mtp pass time: %lld passes: launch %.1f us, device wait %.1f us, sample+rest %.1f us, "
+                                "first pass %.1f us\n", (long long) n, (double) a_launch / n, (double) a_wait / n,
+                                (double) a_rest / n, n_first ? (double) a_first / n_first : 0.0);
+                        a_launch = a_wait = a_rest = a_first = n = n_first = 0;
+                    }
+                }
+            } pts { pass_time, pt0, pt1, pt2, i == 0 };
 
             // rebuild the batch for the next step: the growing-KV paths re-add only the
             // new token (the KV already holds the prefix), while chained heads re-add the

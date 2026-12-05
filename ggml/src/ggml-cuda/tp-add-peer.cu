@@ -952,6 +952,201 @@ static __global__ void tp_exchange_spin_1blk_kernel(
     }
 }
 
+// Tier 3.3b (GGML_TP_DECODE_Q8=1): the decode/verification exchange with a Q8_0 payload instead of FP16. Same
+// protocol as tp_exchange_spin_1blk_kernel (per-row sequence flags, two parities), so the flags stay compatible.
+// A row's slot (2*n_embd bytes, the FP16 layout) holds n_embd int8 values, then n_embd/32 half scales.
+// Thread j owns 8 consecutive values; the 4 threads of a 32-value block sit in one wave (rows are 320 threads,
+// a multiple of the wave), so the block's max is a 4-lane reduction. Each rank adds its own exact partial to the
+// peer's dequantized one, as the FP16 path does.
+// PHASE 0: publish, spin, add (captured graphs); 1: publish only, 2: add only (the eager path waits on the host in
+// between, ok_in = the wait's result), so an eager rank and a capturing rank use the same payload format.
+template <bool record_time, int MAX_CHUNK, int PHASE = 0>
+static __global__ void tp_exchange_spin_1blk_q8_kernel(
+        const float * __restrict__ self,
+        float       * __restrict__ dst,
+        uint32_t    * seq,
+        void        * pay_raw,
+        tp_hdr      * hdr,
+        const int n_embd,
+        const int n_tokens,
+        const int n_max,
+        const int self_idx,
+        const uint64_t wait_ticks,
+        const int ok_in = 1) {
+    const int tid    = threadIdx.x;
+    const int lane   = tid % WARP_SIZE;
+    const int n8_row = n_embd >> 3;
+    const int n8     = (n_tokens * n_embd) >> 3;
+
+    uint64_t t_start = 0, t_after_write = 0, t_after_spin = 0;
+    if constexpr (record_time) {
+        if (tid == 0) {
+            t_start = tp_gpu_clock();
+        }
+    }
+
+    __shared__ uint32_t s_mine[32];
+    __shared__ int      s_ok;
+    if (tid < n_tokens) {
+        s_mine[tid] = ((volatile uint32_t *) seq)[self_idx * n_max + tid] + (PHASE == 2 ? 0u : 1u);
+    }
+    if (tid == 0) {
+        s_ok = PHASE == 2 ? ok_in : 1;
+    }
+    __syncthreads();
+
+    float4 reg_a[MAX_CHUNK];
+    float4 reg_b[MAX_CHUNK];
+
+#pragma unroll
+    for (int k = 0; k < MAX_CHUNK; ++k) {
+        const int j = tid + k * 1024;
+        if (PHASE != 2 && j < n8) {   // whole waves: n8 is a multiple of n8_row, itself a multiple of the wave
+            const int row    = j / n8_row;
+            const int col    = j - row * n8_row;
+            const int parity = (int) (s_mine[row] & 1u);
+            int8_t * my_row  = (int8_t *) ((half *) pay_raw + ((size_t) (self_idx * 2 + parity) * n_max + row) * n_embd);
+            half   * my_d    = (half *) (my_row + n_embd);
+            const float4 a = ((const float4 *) self)[j * 2 + 0];
+            const float4 b = ((const float4 *) self)[j * 2 + 1];
+            reg_a[k] = a;
+            reg_b[k] = b;
+            float amax = fmaxf(fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)), fmaxf(fabsf(a.z), fabsf(a.w))),
+                               fmaxf(fmaxf(fabsf(b.x), fabsf(b.y)), fmaxf(fabsf(b.z), fabsf(b.w))));
+            amax = warp_reduce_max<4>(amax);
+            const float d   = amax / 127.0f;
+            const float inv = amax == 0.0f ? 0.0f : 127.0f / amax;
+            const uint32_t lo = ((uint32_t) (uint8_t) (int8_t) __float2int_rn(a.x * inv))       |
+                                ((uint32_t) (uint8_t) (int8_t) __float2int_rn(a.y * inv) << 8)  |
+                                ((uint32_t) (uint8_t) (int8_t) __float2int_rn(a.z * inv) << 16) |
+                                ((uint32_t) (uint8_t) (int8_t) __float2int_rn(a.w * inv) << 24);
+            const uint32_t hi = ((uint32_t) (uint8_t) (int8_t) __float2int_rn(b.x * inv))       |
+                                ((uint32_t) (uint8_t) (int8_t) __float2int_rn(b.y * inv) << 8)  |
+                                ((uint32_t) (uint8_t) (int8_t) __float2int_rn(b.z * inv) << 16) |
+                                ((uint32_t) (uint8_t) (int8_t) __float2int_rn(b.w * inv) << 24);
+            ((uint2 *) my_row)[col] = make_uint2(lo, hi);
+            // the wave's 8 scales from lanes 0, 4, .., 28, written by lanes 0 .. 7 (16 contiguous bytes)
+            const float dw = __shfl_sync(0xffffffff, d, (lane & 7) * 4, WARP_SIZE);
+            if (lane < 8) {
+                my_d[(col - (lane & 31) + lane * 4) >> 2] = __float2half(dw);
+            }
+        }
+    }
+    if constexpr (PHASE != 2) {
+        __threadfence_system();
+    }
+    __syncthreads();
+
+    if (PHASE != 2 && tid < n_tokens) {
+        const uint32_t mine_r = s_mine[tid];
+        uint32_t * my_seq_r   = &seq[self_idx * n_max + tid];
+        uint32_t * peer_seq_r = &seq[(1 - self_idx) * n_max + tid];
+#if defined(GGML_USE_HIP)
+        __hip_atomic_store(my_seq_r, mine_r, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
+        *(volatile uint32_t *) my_seq_r = mine_r;
+        __threadfence_system();
+#endif
+        if constexpr (record_time) {
+            if (tid == 0) {
+                t_after_write = tp_gpu_clock();
+            }
+        }
+        const uint64_t t0 = tp_gpu_clock();
+        uint32_t iters = 0;
+        while (PHASE == 0) {
+#if defined(GGML_USE_HIP)
+            const uint32_t peer = __hip_atomic_load(peer_seq_r, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
+            const uint32_t peer = *(volatile uint32_t *) peer_seq_r;
+#endif
+            if ((int32_t) (peer - mine_r) >= 0) {
+                break;
+            }
+            if ((++iters & 15u) == 0u) {
+                const uint64_t now_t = tp_gpu_clock();
+                if (now_t > t0 && (now_t - t0) > wait_ticks) {
+                    atomicExch(&s_ok, 0);
+                    if (atomicCAS(&hdr->err, 0u, 1u) == 0u) {
+                        hdr->rank = self_idx;
+                        hdr->row  = tid;
+                        hdr->mine = mine_r;
+                        hdr->peer = peer;
+                        __threadfence_system();
+                    }
+                    break;
+                }
+            }
+#if defined(GGML_USE_HIP)
+            __builtin_amdgcn_s_sleep(1);
+#endif
+        }
+    }
+    __syncthreads();
+    if constexpr (record_time) {
+        if (tid == 0) {
+            t_after_spin = tp_gpu_clock();
+        }
+    }
+
+    const int ok = s_ok;
+#pragma unroll
+    for (int k = 0; k < MAX_CHUNK; ++k) {
+        const int j = tid + k * 1024;
+        if (PHASE != 1 && j < n8) {
+            float4 a, b;
+            if constexpr (PHASE == 2) {
+                a = ((const float4 *) self)[j * 2 + 0];
+                b = ((const float4 *) self)[j * 2 + 1];
+            } else {
+                a = reg_a[k];
+                b = reg_b[k];
+            }
+            if (ok) {
+                const int row    = j / n8_row;
+                const int col    = j - row * n8_row;
+                const int parity = (int) (s_mine[row] & 1u);
+                const int8_t * peer_row = (const int8_t *) ((const half *) pay_raw +
+                        ((size_t) ((1 - self_idx) * 2 + parity) * n_max + row) * n_embd);
+                const half * peer_d = (const half *) (peer_row + n_embd);
+#if defined(GGML_USE_HIP)
+                typedef uint32_t tp_u32x2 __attribute__((ext_vector_type(2)));
+                const tp_u32x2 qv = __builtin_nontemporal_load(((const tp_u32x2 *) peer_row) + col);
+                const uint2 q = make_uint2(qv[0], qv[1]);
+                const uint16_t dbits = __builtin_nontemporal_load(((const uint16_t *) peer_d) + (col >> 2));
+                half dh;
+                memcpy(&dh, &dbits, sizeof(dh));
+                const float d = __half2float(dh);
+#else
+                const uint2 q = ((const uint2 *) peer_row)[col];
+                const float d = __half2float(peer_d[col >> 2]);
+#endif
+                a.x += d * (float) (int8_t) (q.x);
+                a.y += d * (float) (int8_t) (q.x >> 8);
+                a.z += d * (float) (int8_t) (q.x >> 16);
+                a.w += d * (float) (int8_t) (q.x >> 24);
+                b.x += d * (float) (int8_t) (q.y);
+                b.y += d * (float) (int8_t) (q.y >> 8);
+                b.z += d * (float) (int8_t) (q.y >> 16);
+                b.w += d * (float) (int8_t) (q.y >> 24);
+            }
+            ((float4 *) dst)[j * 2 + 0] = a;
+            ((float4 *) dst)[j * 2 + 1] = b;
+        }
+    }
+    if constexpr (record_time) {
+        __syncthreads();
+        if (tid == 0) {
+            const uint64_t t_end = tp_gpu_clock();
+            atomicAdd(&hdr->spin_write_ticks[self_idx], (unsigned long long) (t_after_write - t_start));
+            atomicAdd(&hdr->spin_wait_ticks[self_idx],  (unsigned long long) (t_after_spin  - t_after_write));
+            atomicAdd(&hdr->spin_add_ticks[self_idx],   (unsigned long long) (t_end         - t_after_spin));
+            atomicAdd(&hdr->spin_total_ticks[self_idx], (unsigned long long) (t_end         - t_start));
+            atomicAdd(&hdr->spin_count[self_idx],       1ull);
+        }
+    }
+}
+
 void ggml_cuda_op_tp_add_peer(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * self = dst->src[0];
 
@@ -1009,6 +1204,29 @@ void ggml_cuda_op_tp_add_peer(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 #endif
         const int n_tot = n_tokens * n_embd;
         const int max_chunks_1blk = use_fp16 ? ((n_tot / 8 + 1023) / 1024) : ((n_tot / 4 + 1023) / 1024);
+        // GGML_TP_DECODE_Q8=1 (Tier 3.3b): Q8_0 payload (the same env on both ranks: the payload layouts differ)
+        static const bool dec_q8 = getenv("GGML_TP_DECODE_Q8") && atoi(getenv("GGML_TP_DECODE_Q8")) != 0;
+        const int max_chunks_q8 = (n_tot / 8 + 1023) / 1024;
+        if (dec_q8 && one_blk && n_embd % 256 == 0 && max_chunks_q8 >= 1 && max_chunks_q8 <= 5 && pay == g_tp_pay) {
+            auto launch_q8 = [&]<int MC>() {
+                if (time_on) {
+                    tp_exchange_spin_1blk_q8_kernel<true, MC><<<1, 1024, 0, ctx.stream()>>>(
+                        self_d, dst_d, seq, pay, hdr, n_embd, n_tokens, (int) g_tp_n_max, self_idx, wait_ticks);
+                } else {
+                    tp_exchange_spin_1blk_q8_kernel<false, MC><<<1, 1024, 0, ctx.stream()>>>(
+                        self_d, dst_d, seq, pay, hdr, n_embd, n_tokens, (int) g_tp_n_max, self_idx, wait_ticks);
+                }
+            };
+            switch (max_chunks_q8) {
+                case 1: launch_q8.template operator()<1>(); break;
+                case 2: launch_q8.template operator()<2>(); break;
+                case 3: launch_q8.template operator()<3>(); break;
+                case 4: launch_q8.template operator()<4>(); break;
+                default: launch_q8.template operator()<5>(); break;
+            }
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
         if (one_blk && max_chunks_1blk >= 1 && max_chunks_1blk <= 5 && pay == g_tp_pay) {
             auto launch_1blk = [&]<int MC>() {
                 if (use_fp16) {
@@ -1240,6 +1458,57 @@ void ggml_cuda_op_tp_add_peer(ggml_backend_cuda_context & ctx, ggml_tensor * dst
                     }
                 }
             }
+            return;
+        }
+    }
+
+    // GGML_TP_DECODE_Q8: the eager form of the Q8 exchange for the batches the captured path takes (same format)
+    {
+        static const bool dec_q8 = getenv("GGML_TP_DECODE_Q8") && atoi(getenv("GGML_TP_DECODE_Q8")) != 0;
+        static const bool one_blk = !getenv("GGML_TP_SPIN_1BLK") || atoi(getenv("GGML_TP_SPIN_1BLK")) != 0;
+        const int max_chunks_q8 = (n_tokens * n_embd / 8 + 1023) / 1024;
+        if (dec_q8 && one_blk && n_tokens <= 32 && n_tokens <= (int) g_tp_n_max && n_embd % 256 == 0 &&
+                max_chunks_q8 >= 1 && max_chunks_q8 <= 5 && pay == g_tp_pay) {
+            auto launch_ph = [&]<int MC, int PH>(int ok_in) {
+                tp_exchange_spin_1blk_q8_kernel<false, MC, PH><<<1, 1024, 0, ctx.stream()>>>(
+                    self_d, dst_d, seq, pay, hdr, n_embd, n_tokens, (int) g_tp_n_max, self_idx, 0, ok_in);
+            };
+            auto launch = [&]<int PH>(int ok_in) {
+                switch (max_chunks_q8) {
+                    case 1: launch_ph.template operator()<1, PH>(ok_in); break;
+                    case 2: launch_ph.template operator()<2, PH>(ok_in); break;
+                    case 3: launch_ph.template operator()<3, PH>(ok_in); break;
+                    case 4: launch_ph.template operator()<4, PH>(ok_in); break;
+                    default: launch_ph.template operator()<5, PH>(ok_in); break;
+                }
+            };
+            launch.template operator()<1>(1);
+            CUDA_CHECK(cudaGetLastError());
+            if (!ggml_cuda_moe_hosted_wait((void *) ctx.stream(), nullptr, ctx.device)) {
+                CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+            }
+            const uint64_t t0 = tp_now_ms();
+            int bad = -1;
+            uint32_t bad_mine = 0, bad_peer = 0;
+            for (int r = 0; r < n_tokens && bad < 0; ++r) {
+                const uint32_t mine = ((volatile uint32_t *) seq)[self_idx * (int) g_tp_n_max + r];
+                uint32_t peer = __atomic_load_n(&seq[(1 - self_idx) * (int) g_tp_n_max + r], __ATOMIC_ACQUIRE);
+                while ((int32_t) (peer - mine) < 0) {
+                    if (tp_now_ms() - t0 > timeout_ms) {
+                        bad = r; bad_mine = mine; bad_peer = peer;
+                        break;
+                    }
+                    peer = __atomic_load_n(&seq[(1 - self_idx) * (int) g_tp_n_max + r], __ATOMIC_ACQUIRE);
+                }
+            }
+            if (bad >= 0) {
+                tp_hdr * h = tp_hdr_ptr();
+                if (__sync_bool_compare_and_swap(&h->err, 0u, 1u)) {
+                    h->rank = self_idx; h->row = bad; h->mine = bad_mine; h->peer = bad_peer;
+                }
+            }
+            launch.template operator()<2>(bad < 0 ? 1 : 0);
+            CUDA_CHECK(cudaGetLastError());
             return;
         }
     }
