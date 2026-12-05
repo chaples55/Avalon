@@ -4469,7 +4469,7 @@ static bool ggml_cuda_graph_check_compability(ggml_backend_cuda_context & ctx, g
                 tp_dump_left--;
                 for (int k = std::max(0, i - 14); k < std::min(cgraph->n_nodes, i + 16); k++) {
                     const ggml_tensor * t = cgraph->nodes[k];
-                    GGML_LOG_INFO("tp dump [%d]%s %-16s %-28s src0=%s src1=%s ne=%lld,%lld,%lld\n", k, k == i ? "*" : " ",
+                    fprintf(stderr, "tp dump [%d]%s %-16s %-28s src0=%s src1=%s ne=%lld,%lld,%lld\n", k, k == i ? "*" : " ",
                         ggml_op_desc(t), t->name, t->src[0] ? t->src[0]->name : "-", t->src[1] ? t->src[1]->name : "-",
                         (long long) t->ne[0], (long long) t->ne[1], (long long) t->ne[2]);
                 }

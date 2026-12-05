@@ -21,6 +21,7 @@
 #include "quantize.cuh"
 #include "vecdotq.cuh"
 
+#include <atomic>
 #include <cmath>
 
 static constexpr int QWEN4_HC_MAX_TOKENS = 8;
@@ -1656,18 +1657,31 @@ int ggml_cuda_qwen4_hc_fuse_tp_k1(ggml_backend_cuda_context & ctx, ggml_cgraph *
     if (disabled || tp->op != GGML_OP_TP_ADD_PEER) {
         return 0;
     }
+    // GGML_TP_FUSE_STATS=N (diagnostic): every N exchanges seen here, how many were fused and why the others were not
+    static const int stats_every = getenv("GGML_TP_FUSE_STATS") ? atoi(getenv("GGML_TP_FUSE_STATS")) : 0;
+    static std::atomic<long long> st_seen{0}, st_fused{0}, st_no_k1{0}, st_no_tp{0}, st_no_k1fuse{0};
+    const auto account = [&](std::atomic<long long> & c) {
+        c++;
+        if (stats_every > 0 && ++st_seen % stats_every == 0) {
+            fprintf(stderr, "tp fuse k1: %lld exchanges, fused %lld, no K1 after %lld, exchange not fusable %lld, K1 declined %lld\n",
+                    st_seen.load(), st_fused.load(), st_no_k1.load(), st_no_tp.load(), st_no_k1fuse.load());
+        }
+    };
     int k1 = i + 1;
     while (k1 < cgraph->n_nodes && qwen4_hc_is_view(cgraph->nodes[k1])) {
         ++k1;
     }
     if (!ggml_cuda_qwen4_hc_k1_at(cgraph, k1) || cgraph->nodes[k1 + 3]->src[0] != tp) {
+        account(st_no_k1);
         return 0;
     }
     ggml_cuda_tp_xargs x;
     if (!ggml_cuda_tp_fusable(ctx, tp, &x)) {
+        account(st_no_tp);
         return 0;
     }
     const int skip = qwen4_hc_fuse_k1(ctx, cgraph, k1, check_ranges, nullptr, nullptr, 0, tp, &x);
+    account(skip > 0 ? st_fused : st_no_k1fuse);
     return skip > 0 ? (k1 - i) + skip : 0;
 }
 

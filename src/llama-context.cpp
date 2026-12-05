@@ -2499,7 +2499,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             acc[0] += ut_t[1] ? ms(0, 1) : ms(0, 3); acc[1] += ms(1, 2); acc[2] += ms(2, 3); acc[3] += ms(3, 4);
             acc[4] += ms(4, 5); acc[5] += ms(5, 6); acc[6] += ms(6, 7); acc[7] += ut_t[1] ? 1 : 0;
             if ((acc[8] += 1) >= 1000) {
-                LLAMA_LOG_INFO("%s: 1-token ubatch timing (ctx %p, mean of 1000, us): apply/reuse %.1f, build %.1f, alloc %.1f, "
+                fprintf(stderr, "%s: 1-token ubatch timing (ctx %p, mean of 1000, us): apply/reuse %.1f, build %.1f, alloc %.1f, "
                         "inputs %.1f, kv %.1f, launch %.1f, gpu wait %.1f, graphs rebuilt %.0f\n", __func__, (void *) this,
                         acc[0], acc[1], acc[2], acc[3], acc[4], acc[5], acc[6], acc[7]);
                 acc.fill(0.0);
