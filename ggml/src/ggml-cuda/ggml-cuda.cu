@@ -4433,7 +4433,7 @@ static bool ggml_cuda_graph_check_compability(ggml_backend_cuda_context & ctx, g
 // tokens, built in the same memory by llama.cpp) one shared entry, each change of draft length reset it (a step
 // run kernel by kernel, then a new capture); the node count and the first node's shape tell them apart, and a
 // collision only costs a capture (the properties of every node are compared before a replay)
-static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
+static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph, bool variant = false) {
     const ggml_tensor * n0 = cgraph->nodes[0];
     uintptr_t key = (uintptr_t) n0;
     key ^= (uintptr_t) cgraph->n_nodes * 0x9E3779B97F4A7C15ull;
@@ -4443,13 +4443,17 @@ static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
     for (int i = 1; i < std::min(cgraph->n_nodes, 16); i++) {
         key = key*0x100000001B3ull ^ (uintptr_t) cgraph->nodes[i]->ne[1];
     }
+    // adaptive MoE variant (GGML_CUDA_MOE_SPLIT_ADAPT): the no-split capture has its own graph
+    if (variant) {
+        key ^= (uintptr_t) 0xD6E8FEB86659FD93ull;
+    }
     return (const void *) key;
 }
 
 static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
     bool res = false;
 
-    const void * graph_key = ggml_cuda_graph_get_key(cgraph);
+    const void * graph_key = ggml_cuda_graph_get_key(cgraph, cuda_ctx->moe_nosplit);
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
 
     if (cgraph->uid != 0 &&
@@ -5992,6 +5996,19 @@ static bool ggml_cuda_router_defer_ok(const ggml_cgraph * cgraph, int i) {
     const ggml_tensor * w = node->src[0];
     const ggml_tensor * y = node->src[1];
     const int64_t k = w->ne[0];
+    // DIAGNOSTIC (GGML_CUDA_MOE_ROUTER_DIAG=1): which router weights the defer check sees (BF16 = fusable)
+    {
+        static const bool diag = getenv("GGML_CUDA_MOE_ROUTER_DIAG") && atoi(getenv("GGML_CUDA_MOE_ROUTER_DIAG")) != 0;
+        static int n_bf16 = 0, n_other = 0;
+        if (diag && w->ne[1] == TOPK_MOE_HOSTED_N_EXPERT && w->ne[2] == 1) {
+            (w->type == GGML_TYPE_BF16 ? n_bf16 : n_other)++;
+            if ((n_bf16 + n_other) % 96 == 1) {
+                fprintf(stderr, "router diag: bf16=%d other=%d (this: %s ne0=%lld y_ne1=%lld contiguous=%d cuda=%d)\n", n_bf16, n_other,
+                        ggml_type_name(w->type), (long long) k, (long long) y->ne[1], (int) ggml_is_contiguous(w),
+                        (int) (w->buffer && ggml_backend_buft_is_cuda(w->buffer->buft)));
+            }
+        }
+    }
     if (w->type != GGML_TYPE_BF16 || w->ne[1] != TOPK_MOE_HOSTED_N_EXPERT || w->ne[2] != 1 || w->ne[3] != 1 ||
             !ggml_is_contiguous(w) || !w->buffer || !ggml_backend_buft_is_cuda(w->buffer->buft) ||
             y->type != GGML_TYPE_F32 || y->ne[0] != k || y->ne[1] < 1 || y->ne[1] > 8 || y->ne[2] != 1 || y->ne[3] != 1 ||
@@ -8488,6 +8505,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
     bool graph_evaluated_or_captured = false;
     cuda_ctx->split_wait_captured = false;
     cuda_ctx->moe_gpu_fast_captured = false;
+    cuda_ctx->moe_nosplit_captured = false;
 
     // flag used to determine whether it is an integrated_gpu
     const bool integrated            = ggml_cuda_info().devices[cuda_ctx->device].integrated;
@@ -8988,6 +9006,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             CUDA_CHECK(cudaStreamEndCapture(cuda_ctx->stream(), &graph->graph));
             graph->split_wait = cuda_ctx->split_wait_captured;
             graph->moe_gpu_fast = cuda_ctx->moe_gpu_fast_captured;
+            graph->moe_nosplit = cuda_ctx->moe_nosplit_captured;
             ggml_cuda_moe_split_capture_end(cuda_ctx->device, graph);
             graph_evaluated_or_captured = true; // CUDA graph has been captured
 
@@ -9011,7 +9030,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         // Launch graph (EXPERT SPLIT: the other cards' graphs recorded with it first)
         ggml_cuda_moe_split_graph_launch(cuda_ctx->device, graph);
         if (graph->moe_gpu_fast) {
-            ggml_cuda_moe_hosted_prepare_graph(cuda_ctx->device, cuda_ctx->stream());
+            ggml_cuda_moe_hosted_prepare_graph(cuda_ctx->device, cuda_ctx->stream(), graph->moe_nosplit);
         }
         CUDA_CHECK(cudaGraphLaunch(graph->instance, cuda_ctx->stream()));
         cuda_ctx->split_wait_queued |= graph->split_wait;
@@ -9064,7 +9083,8 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     const void * graph_key = nullptr;
 
 #ifdef USE_CUDA_GRAPH
-    graph_key = ggml_cuda_graph_get_key(cgraph);
+    cuda_ctx->moe_nosplit = ggml_cuda_moe_nosplit_variant(cuda_ctx->device);
+    graph_key = ggml_cuda_graph_get_key(cgraph, cuda_ctx->moe_nosplit);
 
     ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
 
@@ -10316,7 +10336,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     }
 
 #ifdef USE_CUDA_GRAPH
-    const void * graph_key = ggml_cuda_graph_get_key(cgraph);
+    const void * graph_key = ggml_cuda_graph_get_key(cgraph, cuda_ctx->moe_nosplit);
     const bool use_cuda_graph = ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
 #else
     const bool use_cuda_graph = false;

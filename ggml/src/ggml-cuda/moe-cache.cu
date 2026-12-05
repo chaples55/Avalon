@@ -37,7 +37,8 @@ bool ggml_cuda_moe_hosted_wait(void * stream, void * event, int device) {
 void ggml_cuda_moe_split_capture_begin(int device, const void * owner) { (void) device; (void) owner; }
 void ggml_cuda_moe_split_capture_end(int device, const void * owner) { (void) device; (void) owner; }
 void ggml_cuda_moe_split_graph_launch(int device, const void * owner) { (void) device; (void) owner; }
-void ggml_cuda_moe_hosted_prepare_graph(int device, void * stream) { (void) device; (void) stream; }
+void ggml_cuda_moe_hosted_prepare_graph(int device, void * stream, bool nosplit) { (void) device; (void) stream; (void) nosplit; }
+bool ggml_cuda_moe_nosplit_variant(int device) { (void) device; return false; }
 
 void * ggml_cuda_host_rows_buffer(size_t bytes) {
     (void) bytes;
@@ -8283,6 +8284,12 @@ struct moe_hosted_state {
     uint64_t sync_calls = 0;
     uint64_t sync_layers = 0;
     bool fast_logged = false;
+    // GGML_CUDA_MOE_SPLIT_ADAPT: warm decode runs a graph captured without the MOE_SPLIT kernels (144 launches a step that do
+    // nothing when every layer hits); cold (right after a long prompt) the SPLIT graph moves CPU rows to the GPU
+    std::atomic<bool> nosplit_pass{false};   // the graph running now has no MOE_SPLIT kernels (its fast layers)
+    std::atomic<bool> nosplit_mode{false};   // the variant the next compute call picks
+    double fast_ema = -1.0;
+    uint64_t ema_fast0 = 0, ema_slow0 = 0;
 };
 
 #define MOE_GPU_FAST_MAX_ROWS 128
@@ -10468,7 +10475,12 @@ static int moe_hosted_split(moe_hosted_state * st, moe_hosted_layer * layer, int
     if (!st->split_cards.empty() && layer->h_plan2k) {
         memset(layer->h_plan2k, 0, (size_t) MOE_SPLIT_MAX_CARDS * 3 * rows * sizeof(uint64_t));
     }
-    if (!moe_split_enabled() || n_tokens < 2) {
+    bool nosplit_layer = false;
+    if (st->nosplit_pass.load(std::memory_order_acquire)) {
+        const moe_cache_layer * cl = moe_cache_layer_of(*st->device, layer->gate_w->data);
+        nosplit_layer = !(cl && cl->guest);   // gpu_fast excludes the MTP's guest layer: its graph nodes keep the SPLIT kernels
+    }
+    if (!moe_split_enabled() || n_tokens < 2 || nosplit_layer) {
         moe_split_cards_release(st, layer, seq);
         return n_cpu;
     }
@@ -11861,6 +11873,7 @@ static void moe_hosted_finish_fast_pass(moe_hosted_state & st) {
     if (!st.gpu_fast_active.exchange(false, std::memory_order_acq_rel)) {
         return;
     }
+    st.nosplit_pass.store(false, std::memory_order_release);
     std::vector<moe_hosted_layer *> layers;
     {
         std::lock_guard<std::mutex> lock(st.mu);
@@ -11959,6 +11972,27 @@ static void moe_hosted_finish_fast_pass(moe_hosted_state & st) {
     if (wake_worker) {
         session.cv.notify_all();
     }
+    {
+        static const bool adapt = !getenv("GGML_CUDA_MOE_SPLIT_ADAPT") || atoi(getenv("GGML_CUDA_MOE_SPLIT_ADAPT")) != 0;
+        const uint64_t df = st.fast_layers - st.ema_fast0, ds = st.slow_layers - st.ema_slow0;
+        if (adapt && df + ds >= 24) {
+            st.ema_fast0 = st.fast_layers;
+            st.ema_slow0 = st.slow_layers;
+            const double r = (double) df / (double) (df + ds);
+            st.fast_ema = st.fast_ema < 0.0 ? r : st.fast_ema * (15.0 / 16.0) + r * (1.0 / 16.0);
+            const bool was = st.nosplit_mode.load(std::memory_order_relaxed);
+            bool now = was;
+            if (!was && st.fast_ema >= 0.66) { now = true; }
+            else if (was && st.fast_ema < 0.52) { now = false; }
+            if (now != was) {
+                st.nosplit_mode.store(now, std::memory_order_relaxed);
+                static const bool log_sw = getenv("GGML_CUDA_MOE_GPU_FAST_STATS") && atoi(getenv("GGML_CUDA_MOE_GPU_FAST_STATS")) != 0;
+                if (log_sw) {
+                    fprintf(stderr, "[moe-cache] CUDA%d split-adapt: fast-hit ema %.3f -> %s graph\n", device.physical, st.fast_ema, now ? "NOSPLIT" : "SPLIT");
+                }
+            }
+        }
+    }
     if (!st.fast_logged && st.fast_layers >= 48) {
         st.fast_logged = true;
         fprintf(stderr, "[moe-cache] CUDA%d GPU-direct fast-path active: fast=%llu slow=%llu syncs=%llu (%llu dirty layers)\n",
@@ -11974,7 +12008,7 @@ static void moe_hosted_finish_fast_pass(moe_hosted_state & st) {
     }
 }
 
-void ggml_cuda_moe_hosted_prepare_graph(int device, void * stream_ptr) {
+void ggml_cuda_moe_hosted_prepare_graph(int device, void * stream_ptr, bool nosplit) {
     moe_hosted_state * st = nullptr;
     {
         std::lock_guard<std::mutex> lock(g_hosted_mu);
@@ -12074,6 +12108,7 @@ void ggml_cuda_moe_hosted_prepare_graph(int device, void * stream_ptr) {
             }
             st->shadow_version = cur_ver;
         }
+        st->nosplit_pass.store(nosplit, std::memory_order_release);
         st->gpu_fast_active.store(true, std::memory_order_release);
     }
     if (!dirty.empty()) {
@@ -12093,6 +12128,16 @@ void ggml_cuda_moe_hosted_prepare_graph(int device, void * stream_ptr) {
         st->sync_calls++;
         st->sync_layers += dirty.size();
     }
+}
+
+bool ggml_cuda_moe_nosplit_variant(int device) {
+    std::lock_guard<std::mutex> lock(g_hosted_mu);
+    for (const auto & entry : g_hosted) {
+        if (entry.second && entry.first.second == device) {
+            return entry.second->nosplit_mode.load(std::memory_order_relaxed);
+        }
+    }
+    return false;
 }
 
 bool ggml_cuda_moe_hosted_wait(void * stream_ptr, void * event_ptr, int device) {
@@ -14872,6 +14917,10 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
     if (gpu_fast) {
         ctx.moe_gpu_fast_captured = true;
     }
+    const bool nosplit_here = gpu_fast && ctx.moe_nosplit;
+    if (nosplit_here) {
+        ctx.moe_nosplit_captured = true;
+    }
     k_moe_hosted_enter<<<MOE_HOSTED_ENTER_BLOCKS + (rta.x ? rta.nrows : 0), 256, 0, stream>>>((const float *) act->data,
                                               moe_hosted_act_f32() || !st->split_cards.empty() ? layer->m_act : nullptr, layer->m_act8, (int64_t) n_tokens * n_embd,
                                               tk ? tp.logits : nullptr, tk ? tp.weights : nullptr, tp.clamp, tp.scale,
@@ -14949,7 +14998,7 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
     ctx.split_wait_captured = true;
 #endif
     // SPLIT: the rows of the expert moved to the GPU, once it arrived; the kernels skip every other row
-    const bool split_on = moe_split_enabled() && n_tokens >= 2;
+    const bool split_on = moe_split_enabled() && n_tokens >= 2 && !nosplit_here;
     if (split_on) {
         ctx.split_wait_queued = true;
         ctx.split_wait_captured = true;
