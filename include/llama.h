@@ -1223,6 +1223,13 @@ extern "C" {
     // returns NULL for invalid ids.
     LLAMA_API float * llama_get_logits_ith(struct llama_context * ctx, int32_t i);
 
+    // A summary of the logits of the ith token, when the context made one instead of copying the row (tensor-parallel
+    // vocab split, LLAMA_TP_VOCAB_TOPK): *n candidates, sorted by logit then id; every other token has a logit <= *thresh;
+    // the row's maximum, its first index (LLAMA_TOKEN_NULL: every logit -inf or NaN) and its log-sum-exp. Call it before
+    // llama_get_logits_ith(), which copies the full row. false: no summary (the full row is the only form).
+    LLAMA_API bool llama_get_logits_topk_ith(struct llama_context * ctx, int32_t i, const llama_token ** ids, const float ** logits,
+                                             int32_t * n, float * thresh, llama_token * argmax, float * max_logit, float * lse);
+
     // Get all output token embeddings.
     // when pooling_type == LLAMA_POOLING_TYPE_NONE or when using a generative model,
     // the embeddings for which llama_batch.logits[i] != 0 are stored contiguously

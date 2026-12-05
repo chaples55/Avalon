@@ -362,6 +362,40 @@ private:
     float *                  tp_logits_dst   = nullptr;
     int64_t                  tp_logits_vocab = 0;
     int32_t                  tp_logits_nout  = 0;
+    // vocab top-k (LLAMA_TP_VOCAB_TOPK, plan 2P.3): this ubatch's rows are summarized on each device instead of copied
+    bool                     tp_logits_topk  = false;
+    const void *             tp_vtopk_h1     = nullptr;   // rank 1's summaries (ggml_cuda_vtopk_row), set by its thread
+    ggml_backend_t           tp_vtopk_b1     = nullptr;
+    int64_t                  tp_vtopk_ncols1 = 0;
+
+    // the rows [0, n_rows) of the last decode as each rank's top-k summary: logits.data holds them only once
+    // vtopk_materialize() has copied them from the devices (any reader of the full rows calls it)
+    struct vtopk_state {
+        bool           reserved = false;   // the device buffers were asked for
+        bool           ok       = false;   // ... and are there
+        bool           active   = false;
+        bool           full     = true;
+        bool           merged   = false;
+        int32_t        n_rows   = 0;
+        int64_t        half_v   = 0;
+        const void *   h[2]       = { nullptr, nullptr };
+        ggml_backend_t backend[2] = { nullptr, nullptr };
+        std::vector<llama_token> ids;      // [n_rows][2 K]
+        std::vector<float>       vals;
+        std::vector<int32_t>     n;
+        std::vector<float>       thresh;
+        std::vector<float>       maxv;
+        std::vector<float>       lse;
+        std::vector<llama_token> argmax;
+        uint64_t n_fast = 0;   // rows summarized
+        uint64_t n_full = 0;   // of those, rows copied afterwards
+    } vtopk;
+    void vtopk_materialize();
+    void vtopk_merge();
+public:
+    bool get_logits_topk_ith(int32_t i, const llama_token ** ids, const float ** vals, int32_t * n, float * thresh,
+                             llama_token * argmax, float * max_logit, float * lse);
+private:
     ggml_context_ptr        stage_ctx;
     ggml_backend_buffer_ptr stage_buf_out[2];
     ggml_backend_buffer_ptr stage_buf_in[2];
