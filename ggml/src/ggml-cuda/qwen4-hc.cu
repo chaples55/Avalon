@@ -541,6 +541,107 @@ static __global__ void qwen4_hc_down_inject_dp4a(
     qwen4_hc_down_inject_dp4a_body<T>({ wa, wb, nullptr, xq8, out_a, out_b, n_in, n_a, n_b, s, b }, blockIdx.x, threadIdx.x, partial);
 }
 
+// Multi-row DP4A K2 (plan 2P.5, GGML_CUDA_QWEN4_HC_K2_MR, default on): a group of QWEN4_HC_K2_MR_WARPS warps computes
+// QWEN4_HC_K2_MR_ROWS rows, groups of 8 lanes striding over the blocks as above; the activation words and scales of a
+// block are read once and used for both rows. Twice the warps per row and half the activation reads: 9.3 us against
+// 11.1 us for the 4-warp body (scripts/p2/hcbench.hip, T = 5, 324 rows of 10240, weights from VRAM). In K1+K2 the
+// 1024-thread workgroups still take 8 rows (4 groups of 2), so the grid is unchanged.
+static constexpr int QWEN4_HC_K2_MR_WARPS = 8;
+static constexpr int QWEN4_HC_K2_MR_ROWS  = 2;
+static constexpr int QWEN4_HC_K2_MR_THREADS = QWEN4_HC_K2_MR_WARPS * WARP_SIZE;
+static_assert(QWEN4_HC_K1_THREADS / QWEN4_HC_K2_MR_THREADS * QWEN4_HC_K2_MR_ROWS == QWEN4_HC_K12_DP4A_ROWS,
+        "K1+K2 takes the same rows per workgroup with either K2 body");
+
+static bool qwen4_hc_k2_mr_on() {
+    static const bool on = !getenv("GGML_CUDA_QWEN4_HC_K2_MR") || atoi(getenv("GGML_CUDA_QWEN4_HC_K2_MR")) != 0;
+    return on;
+}
+
+// row0: the group's first row, tid: the thread in the group, partial: the group's shared memory; every thread of the
+// workgroup calls it (a barrier inside)
+template <int T>
+static __device__ __forceinline__ void qwen4_hc_down_inject_dp4a_mr_body(const qwen4_hc_k2_args & a, const int row0, const int tid,
+        float (*partial)[QWEN4_HC_K2_MR_ROWS][T]) {
+    constexpr int R = QWEN4_HC_K2_MR_ROWS;
+    const int nb     = a.n_in / QK8_0;
+    const int n_rows = a.n_a + a.n_b;
+    const int lane = tid % WARP_SIZE;
+    const int warp = tid / WARP_SIZE;
+    const int grp  = tid >> 3;
+    const int sub  = tid & 7;
+    constexpr int N_GRPS = QWEN4_HC_K2_MR_WARPS * (WARP_SIZE / 8);
+    const size_t rb = (size_t) nb * sizeof(block_q8_0);
+    const block_q8_0 * w[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int row = min(row0 + r, n_rows - 1);
+        w[r] = (const block_q8_0 *) (row < a.n_a ? (const char *) a.wa + (size_t) row * rb : (const char *) a.wb + (size_t) (row - a.n_a) * rb);
+    }
+    float acc[R][T];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            acc[r][t] = 0.0f;
+        }
+    }
+    for (int ib = grp; row0 < n_rows && ib < nb; ib += N_GRPS) {
+        int   xi[T];
+        float dx[T];
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const block_q8_1 & xb = a.xq8[(size_t) t * nb + ib];
+            xi[t] = ((const int *) xb.qs)[sub];
+            dx[t] = __low2float(xb.ds);
+        }
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const float dw = __half2float(w[r][ib].d);
+            const int   wi = get_int_b2(w[r][ib].qs, sub);
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                acc[r][t] = fmaf(dw * dx[t], (float) ggml_cuda_dp4a(wi, xi[t], 0), acc[r][t]);
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const float v = warp_reduce_sum(acc[r][t]);
+            if (lane == 0) {
+                partial[warp][r][t] = v;
+            }
+        }
+    }
+    __syncthreads();
+    if (tid < R * T) {
+        const int r = tid / T, t = tid % T, row = row0 + r;
+        if (row < n_rows) {
+            float v = 0.0f;
+#pragma unroll
+            for (int k = 0; k < QWEN4_HC_K2_MR_WARPS; ++k) {
+                v += partial[k][r][t];
+            }
+            if (row < a.n_a) {
+                a.out_a[(size_t) t * a.n_a + row] = v;
+            } else {
+                const float y = v * a.s + a.b;
+                a.out_b[(size_t) t * a.n_b + row - a.n_a] = y / (1.0f + expf(-y));
+            }
+        }
+    }
+}
+
+template <int T>
+static __global__ void __launch_bounds__(QWEN4_HC_K2_MR_THREADS) qwen4_hc_down_inject_dp4a_mr(
+        const void * wa, const void * wb, const block_q8_1 * xq8,
+        float * out_a, float * out_b, int n_in, int n_a, int n_b, float s, float b) {
+    __shared__ float partial[QWEN4_HC_K2_MR_WARPS][QWEN4_HC_K2_MR_ROWS][T];
+    qwen4_hc_down_inject_dp4a_mr_body<T>({ wa, wb, nullptr, xq8, out_a, out_b, n_in, n_a, n_b, s, b },
+            blockIdx.x * QWEN4_HC_K2_MR_ROWS, threadIdx.x, partial);
+}
+
 template <int T>
 static void qwen4_hc_down_inject_dp4a_launch(
         const void * wa, const void * wb, const block_q8_1 * xq8,
@@ -550,6 +651,11 @@ static void qwen4_hc_down_inject_dp4a_launch(
             qwen4_hc_down_inject_dp4a_launch<T - 1>(wa, wb, xq8, out_a, out_b, n_in, n_a, n_b, T_run, s, b, stream);
             return;
         }
+    }
+    if (qwen4_hc_k2_mr_on()) {
+        qwen4_hc_down_inject_dp4a_mr<T><<<(n_a + n_b + QWEN4_HC_K2_MR_ROWS - 1) / QWEN4_HC_K2_MR_ROWS, QWEN4_HC_K2_MR_THREADS, 0, stream>>>(
+                wa, wb, xq8, out_a, out_b, n_in, n_a, n_b, s, b);
+        return;
     }
     qwen4_hc_down_inject_dp4a<T><<<n_a + n_b, QWEN4_HC_K2_DP4A_WARPS * WARP_SIZE, 0, stream>>>(
             wa, wb, xq8, out_a, out_b, n_in, n_a, n_b, s, b);
@@ -622,7 +728,7 @@ static __global__ void qwen4_hc_k1_k2(const qwen4_hc_k1_args a1, const qwen4_hc_
     }
 }
 
-template <int T>
+template <int T, bool MR>
 __launch_bounds__(QWEN4_HC_K1_THREADS, 1)
 static __global__ void qwen4_hc_k1_k2_dp4a(const qwen4_hc_k1_args a1, const qwen4_hc_k2_args a2) {
     const int n_k1 = a1.hc * T;
@@ -651,10 +757,18 @@ static __global__ void qwen4_hc_k1_k2_dp4a(const qwen4_hc_k1_args a1, const qwen
         }
         __syncthreads();
         ggml_cuda_fence_acquire_device();
-        __shared__ float partial[QWEN4_HC_K12_DP4A_ROWS][QWEN4_HC_K2_DP4A_WARPS][T];
-        const int g   = threadIdx.x / (QWEN4_HC_K2_DP4A_WARPS * WARP_SIZE);
-        const int row = ((int) blockIdx.x - n_k1) * QWEN4_HC_K12_DP4A_ROWS + g;
-        qwen4_hc_down_inject_dp4a_body<T>(a2, row, threadIdx.x % (QWEN4_HC_K2_DP4A_WARPS * WARP_SIZE), partial[g], row < a2.n_a + a2.n_b);
+        if constexpr (MR) {
+            constexpr int N_G = QWEN4_HC_K1_THREADS / QWEN4_HC_K2_MR_THREADS;
+            __shared__ float partial[N_G][QWEN4_HC_K2_MR_WARPS][QWEN4_HC_K2_MR_ROWS][T];
+            const int g    = threadIdx.x / QWEN4_HC_K2_MR_THREADS;
+            const int row0 = ((int) blockIdx.x - n_k1) * QWEN4_HC_K12_DP4A_ROWS + g * QWEN4_HC_K2_MR_ROWS;
+            qwen4_hc_down_inject_dp4a_mr_body<T>(a2, row0, threadIdx.x % QWEN4_HC_K2_MR_THREADS, partial[g]);
+        } else {
+            __shared__ float partial[QWEN4_HC_K12_DP4A_ROWS][QWEN4_HC_K2_DP4A_WARPS][T];
+            const int g   = threadIdx.x / (QWEN4_HC_K2_DP4A_WARPS * WARP_SIZE);
+            const int row = ((int) blockIdx.x - n_k1) * QWEN4_HC_K12_DP4A_ROWS + g;
+            qwen4_hc_down_inject_dp4a_body<T>(a2, row, threadIdx.x % (QWEN4_HC_K2_DP4A_WARPS * WARP_SIZE), partial[g], row < a2.n_a + a2.n_b);
+        }
     }
 #if defined(GGML_USE_HIP)
     if (threadIdx.x == 0 && __hip_atomic_fetch_add(&g_qwen4_hc_k12[64], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) == gridDim.x - 1) {
@@ -681,10 +795,11 @@ static void qwen4_hc_k1_k2_dp4a_launch(const qwen4_hc_k1_args & a1, const qwen4_
     const int k2_blocks = (a2.n_a + a2.n_b + QWEN4_HC_K12_DP4A_ROWS - 1) / QWEN4_HC_K12_DP4A_ROWS;
     if (a1.hc * T + k2_blocks > 76) {
         qwen4_hc_combine_norm_f32<<<dim3(a1.hc, T), QWEN4_HC_K1_THREADS, 0, stream>>>(a1);
-        qwen4_hc_down_inject_dp4a<T><<<a2.n_a + a2.n_b, QWEN4_HC_K2_DP4A_WARPS * WARP_SIZE, 0, stream>>>(
-            a2.wa, a2.wb, a2.xq8, a2.out_a, a2.out_b, a2.n_in, a2.n_a, a2.n_b, a2.s, a2.b);
+        qwen4_hc_down_inject_dp4a_launch<T>(a2.wa, a2.wb, a2.xq8, a2.out_a, a2.out_b, a2.n_in, a2.n_a, a2.n_b, T, a2.s, a2.b, stream);
+    } else if (qwen4_hc_k2_mr_on()) {
+        qwen4_hc_k1_k2_dp4a<T, true><<<a1.hc * T + k2_blocks, QWEN4_HC_K1_THREADS, 0, stream>>>(a1, a2);
     } else {
-        qwen4_hc_k1_k2_dp4a<T><<<a1.hc * T + k2_blocks, QWEN4_HC_K1_THREADS, 0, stream>>>(a1, a2);
+        qwen4_hc_k1_k2_dp4a<T, false><<<a1.hc * T + k2_blocks, QWEN4_HC_K1_THREADS, 0, stream>>>(a1, a2);
     }
 }
 
