@@ -4462,6 +4462,18 @@ static bool ggml_cuda_graph_check_compability(ggml_backend_cuda_context & ctx, g
             if (!tp_graphs || ggml_nrows(node->src[0]) > 32) {
                 return false;
             }
+            // GGML_CUDA_TP_DUMP_NODES=N (diagnostic): the graph's nodes around the first N exchanges of the first small
+            // graph, once per process (the fusions that follow an exchange are matched on this order)
+            static int tp_dump_left = getenv("GGML_CUDA_TP_DUMP_NODES") ? atoi(getenv("GGML_CUDA_TP_DUMP_NODES")) : 0;
+            if (tp_dump_left > 0 && ggml_nrows(node->src[0]) >= 2) {
+                tp_dump_left--;
+                for (int k = std::max(0, i - 14); k < std::min(cgraph->n_nodes, i + 16); k++) {
+                    const ggml_tensor * t = cgraph->nodes[k];
+                    GGML_LOG_INFO("tp dump [%d]%s %-16s %-28s src0=%s src1=%s ne=%lld,%lld,%lld\n", k, k == i ? "*" : " ",
+                        ggml_op_desc(t), t->name, t->src[0] ? t->src[0]->name : "-", t->src[1] ? t->src[1]->name : "-",
+                        (long long) t->ne[0], (long long) t->ne[1], (long long) t->ne[2]);
+                }
+            }
         }
 
         // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
@@ -6633,6 +6645,17 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         if (skip == 0) {
             skip = ggml_cuda_try_fuse_fwht_set_rows(*cuda_ctx, cgraph, i);
         }
+        if (skip > 0) {
+            return skip;
+        }
+    }
+
+    // Tier 3.1: the decode exchange inside the K1 + K2 kernel of the combine that reads it (GGML_TP_FUSE_K1)
+    if (node->op == GGML_OP_TP_ADD_PEER) {
+        const int skip = ggml_cuda_qwen4_hc_fuse_tp_k1(*cuda_ctx, cgraph, i,
+            [](const ggml_cgraph * g, int idx, int count, const int * outs, int n_outs) {
+                return ggml_cuda_check_fusion_memory_ranges(g, idx, count, outs, n_outs);
+            });
         if (skip > 0) {
             return skip;
         }

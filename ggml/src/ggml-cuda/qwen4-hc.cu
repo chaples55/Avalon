@@ -16,6 +16,7 @@
 // weights of a row either way; BF16 weights are exact in f32 and are multiplied there.
 
 #include "qwen4-hc.cuh"
+#include "tp-add-peer.cuh"
 #include "common.cuh"
 #include "quantize.cuh"
 #include "vecdotq.cuh"
@@ -697,6 +698,139 @@ static constexpr int QWEN4_HC_K12_ROWS = QWEN4_HC_K1_THREADS / (QWEN4_HC_K2_WARP
 
 static __device__ __attribute__((aligned(256))) unsigned g_qwen4_hc_k12[128];   // K1 done [0], finished [64]
 
+// ---------------------------------------------------------------- Tier 3.1: the TP exchange inside K1
+// (GGML_TP_FUSE_K1=1) The exchange before K1 (the attention's partial sums, GGML_OP_TP_ADD_PEER) runs in K1's
+// workgroups instead of its own single-workgroup kernel: the hc workgroups of token t each publish a quarter (an
+// hc-th) of the rank's row t as FP16, the last of them raises the row's flag, all of them wait for the peer's flag,
+// add the peer's quarter and write the sum (the exchange's output); a second count per row lets each workgroup then
+// read the whole summed row for the combine. The flags, their parity and the payload layout are the single-block
+// kernel's (tp-add-peer.cu): a rank that fuses and a rank that does not exchange the same bytes.
+// [0, T): quarters published, [QWEN4_HC_MAX_TOKENS, +T): quarters summed; reset by the kernel's last workgroup
+static __device__ __attribute__((aligned(256))) unsigned g_qwen4_hc_xrow[2 * QWEN4_HC_MAX_TOKENS];
+
+static __device__ __forceinline__ void qwen4_hc_tp_stage(const ggml_cuda_tp_xargs & x, const int n_embd, const int hc,
+        const int c, const int t) {
+    __shared__ uint32_t s_mine;
+    __shared__ int      s_ok;
+    uint32_t * seq = x.seq;
+    if (threadIdx.x == 0) {
+        // read before this workgroup counts itself: the row's flag moves only after all hc counted
+        s_mine = ((volatile uint32_t *) seq)[x.self_idx * x.n_max + t] + 1;
+        s_ok   = 1;
+    }
+    __syncthreads();
+    const uint32_t mine   = s_mine;
+    const int      parity = (int) (mine & 1u);
+    const int      q      = n_embd / hc;    // the quarter, a multiple of 8 (checked on the host)
+    const int      e0     = c * q;
+    const int      j      = threadIdx.x;
+    const bool     act    = j < q / 8;
+    const float  * srow   = x.self + (size_t) t * n_embd + e0;
+    half         * my_row = (half *) x.pay + ((size_t) (x.self_idx * 2 + parity) * x.n_max + t) * n_embd + e0;
+    float4 a = make_float4(0.0f, 0.0f, 0.0f, 0.0f), b = a;
+    if (act) {
+        a = ((const float4 *) srow)[j * 2 + 0];
+        b = ((const float4 *) srow)[j * 2 + 1];
+        half2 h0 = __floats2half2_rn(a.x, a.y);
+        half2 h1 = __floats2half2_rn(a.z, a.w);
+        half2 h2 = __floats2half2_rn(b.x, b.y);
+        half2 h3 = __floats2half2_rn(b.z, b.w);
+        uint4 pack;
+        pack.x = *(uint32_t *) &h0;
+        pack.y = *(uint32_t *) &h1;
+        pack.z = *(uint32_t *) &h2;
+        pack.w = *(uint32_t *) &h3;
+        ((uint4 *) my_row)[j] = pack;
+    }
+    __threadfence_system();   // this workgroup's quarter in host memory before it counts itself
+    __syncthreads();
+    if (threadIdx.x == 0) {
+#if defined(GGML_USE_HIP)
+        const unsigned arrived = __hip_atomic_fetch_add(&g_qwen4_hc_xrow[t], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+        if (arrived == (unsigned) hc - 1) {
+            __hip_atomic_store(&seq[x.self_idx * x.n_max + t], mine, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        }
+        uint32_t * peer_seq = &seq[(1 - x.self_idx) * x.n_max + t];
+        const uint64_t t0 = (uint64_t) wall_clock64();
+        uint32_t iters = 0;
+        while (true) {
+            const uint32_t peer = __hip_atomic_load(peer_seq, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+            if ((int32_t) (peer - mine) >= 0) {
+                break;
+            }
+            if ((++iters & 15u) == 0u) {
+                const uint64_t now_t = (uint64_t) wall_clock64();
+                if (now_t > t0 && (now_t - t0) > x.wait_ticks) {
+                    s_ok = 0;
+                    if (atomicCAS(&x.hdr[0], 0u, 1u) == 0u) {
+                        x.hdr[1] = (uint32_t) x.self_idx;
+                        x.hdr[2] = (uint32_t) t;
+                        x.hdr[3] = mine;
+                        x.hdr[4] = peer;
+                        __threadfence_system();
+                    }
+                    break;
+                }
+            }
+            __builtin_amdgcn_s_sleep(1);
+        }
+#else
+        const unsigned arrived = atomicAdd(&g_qwen4_hc_xrow[t], 1u);
+        if (arrived == (unsigned) hc - 1) {
+            __threadfence_system();
+            *(volatile uint32_t *) &seq[x.self_idx * x.n_max + t] = mine;
+        }
+        while ((int32_t) (*(volatile uint32_t *) &seq[(1 - x.self_idx) * x.n_max + t] - mine) < 0) {
+        }
+#endif
+    }
+    __syncthreads();
+    if (act) {
+        if (s_ok) {
+            const half * peer_row = (const half *) x.pay + ((size_t) ((1 - x.self_idx) * 2 + parity) * x.n_max + t) * n_embd + e0;
+#if defined(GGML_USE_HIP)
+            typedef uint32_t q4_u32x4 __attribute__((ext_vector_type(4)));
+            const q4_u32x4 v = __builtin_nontemporal_load(((const q4_u32x4 *) peer_row) + j);
+            const uint4 pack = {v[0], v[1], v[2], v[3]};
+#else
+            const uint4 pack = ((const uint4 *) peer_row)[j];
+#endif
+            half2 h0, h1, h2, h3;
+            *(uint32_t *) &h0 = pack.x;
+            *(uint32_t *) &h1 = pack.y;
+            *(uint32_t *) &h2 = pack.z;
+            *(uint32_t *) &h3 = pack.w;
+            const float2 f0 = __half22float2(h0);
+            const float2 f1 = __half22float2(h1);
+            const float2 f2 = __half22float2(h2);
+            const float2 f3 = __half22float2(h3);
+            a.x += f0.x; a.y += f0.y; a.z += f1.x; a.w += f1.y;
+            b.x += f2.x; b.y += f2.y; b.z += f3.x; b.w += f3.y;
+        }
+        float * drow = x.dst + (size_t) t * n_embd + e0;
+        ((float4 *) drow)[j * 2 + 0] = a;
+        ((float4 *) drow)[j * 2 + 1] = b;
+    }
+    // the whole summed row before the combine reads it
+    ggml_cuda_fence_release_device();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+#if defined(GGML_USE_HIP)
+        __hip_atomic_fetch_add(&g_qwen4_hc_xrow[QWEN4_HC_MAX_TOKENS + t], 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+        while (__hip_atomic_load(&g_qwen4_hc_xrow[QWEN4_HC_MAX_TOKENS + t], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < (unsigned) hc) {
+            ggml_cuda_poll_pause();
+        }
+#else
+        atomicAdd(&g_qwen4_hc_xrow[QWEN4_HC_MAX_TOKENS + t], 1u);
+        while (ggml_cuda_load_relaxed_device(&g_qwen4_hc_xrow[QWEN4_HC_MAX_TOKENS + t]) < (unsigned) hc) {
+            ggml_cuda_poll_pause();
+        }
+#endif
+    }
+    __syncthreads();
+    ggml_cuda_fence_acquire_device();
+}
+
 template <int T, ggml_type WT>
 __launch_bounds__(QWEN4_HC_K1_THREADS, 1)
 static __global__ void qwen4_hc_k1_k2(const qwen4_hc_k1_args a1, const qwen4_hc_k2_args a2) {
@@ -728,11 +862,14 @@ static __global__ void qwen4_hc_k1_k2(const qwen4_hc_k1_args a1, const qwen4_hc_
     }
 }
 
-template <int T, bool MR>
+template <int T, bool MR, bool TPX = false>
 __launch_bounds__(QWEN4_HC_K1_THREADS, 1)
-static __global__ void qwen4_hc_k1_k2_dp4a(const qwen4_hc_k1_args a1, const qwen4_hc_k2_args a2) {
+static __global__ void qwen4_hc_k1_k2_dp4a(const qwen4_hc_k1_args a1, const qwen4_hc_k2_args a2, const ggml_cuda_tp_xargs tpx) {
     const int n_k1 = a1.hc * T;
     if ((int) blockIdx.x < n_k1) {
+        if constexpr (TPX) {
+            qwen4_hc_tp_stage(tpx, a1.n_embd, a1.hc, blockIdx.x % a1.hc, blockIdx.x / a1.hc);
+        }
         qwen4_hc_combine_norm_body(a1, blockIdx.x % a1.hc, blockIdx.x / a1.hc);
         ggml_cuda_fence_release_device();
         __syncthreads();
@@ -772,11 +909,23 @@ static __global__ void qwen4_hc_k1_k2_dp4a(const qwen4_hc_k1_args a1, const qwen
     }
 #if defined(GGML_USE_HIP)
     if (threadIdx.x == 0 && __hip_atomic_fetch_add(&g_qwen4_hc_k12[64], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) == gridDim.x - 1) {
+        if constexpr (TPX) {
+            for (int k = 0; k < T; ++k) {
+                __hip_atomic_store(&g_qwen4_hc_xrow[k], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                __hip_atomic_store(&g_qwen4_hc_xrow[QWEN4_HC_MAX_TOKENS + k], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            }
+        }
         __hip_atomic_store(&g_qwen4_hc_k12[0], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
         __hip_atomic_store(&g_qwen4_hc_k12[64], 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
     }
 #else
     if (threadIdx.x == 0 && atomicAdd(&g_qwen4_hc_k12[64], 1u) == gridDim.x - 1) {
+        if constexpr (TPX) {
+            for (int k = 0; k < T; ++k) {
+                g_qwen4_hc_xrow[k] = 0;
+                g_qwen4_hc_xrow[QWEN4_HC_MAX_TOKENS + k] = 0;
+            }
+        }
         g_qwen4_hc_k12[0]  = 0;
         g_qwen4_hc_k12[64] = 0;
         __threadfence();
@@ -784,22 +933,37 @@ static __global__ void qwen4_hc_k1_k2_dp4a(const qwen4_hc_k1_args a1, const qwen
 #endif
 }
 
+// whether the fused K1 + K2 kernel (the only one that can take the exchange) runs for this shape
+static bool qwen4_hc_k1_k2_dp4a_single(const qwen4_hc_k1_args & a1, const qwen4_hc_k2_args & a2, int T_run) {
+    const int k2_blocks = (a2.n_a + a2.n_b + QWEN4_HC_K12_DP4A_ROWS - 1) / QWEN4_HC_K12_DP4A_ROWS;
+    return a1.hc * T_run + k2_blocks <= 76;
+}
+
 template <int T>
-static void qwen4_hc_k1_k2_dp4a_launch(const qwen4_hc_k1_args & a1, const qwen4_hc_k2_args & a2, int T_run, cudaStream_t stream) {
+static void qwen4_hc_k1_k2_dp4a_launch(const qwen4_hc_k1_args & a1, const qwen4_hc_k2_args & a2, int T_run, cudaStream_t stream,
+        const ggml_cuda_tp_xargs * tpx = nullptr) {
     if constexpr (T > 1) {
         if (T_run < T) {
-            qwen4_hc_k1_k2_dp4a_launch<T - 1>(a1, a2, T_run, stream);
+            qwen4_hc_k1_k2_dp4a_launch<T - 1>(a1, a2, T_run, stream, tpx);
             return;
         }
     }
     const int k2_blocks = (a2.n_a + a2.n_b + QWEN4_HC_K12_DP4A_ROWS - 1) / QWEN4_HC_K12_DP4A_ROWS;
+    const ggml_cuda_tp_xargs no_tpx = {};
     if (a1.hc * T + k2_blocks > 76) {
+        GGML_ASSERT(tpx == nullptr);
         qwen4_hc_combine_norm_f32<<<dim3(a1.hc, T), QWEN4_HC_K1_THREADS, 0, stream>>>(a1);
         qwen4_hc_down_inject_dp4a_launch<T>(a2.wa, a2.wb, a2.xq8, a2.out_a, a2.out_b, a2.n_in, a2.n_a, a2.n_b, T, a2.s, a2.b, stream);
+    } else if (tpx) {
+        if (qwen4_hc_k2_mr_on()) {
+            qwen4_hc_k1_k2_dp4a<T, true, true><<<a1.hc * T + k2_blocks, QWEN4_HC_K1_THREADS, 0, stream>>>(a1, a2, *tpx);
+        } else {
+            qwen4_hc_k1_k2_dp4a<T, false, true><<<a1.hc * T + k2_blocks, QWEN4_HC_K1_THREADS, 0, stream>>>(a1, a2, *tpx);
+        }
     } else if (qwen4_hc_k2_mr_on()) {
-        qwen4_hc_k1_k2_dp4a<T, true><<<a1.hc * T + k2_blocks, QWEN4_HC_K1_THREADS, 0, stream>>>(a1, a2);
+        qwen4_hc_k1_k2_dp4a<T, true><<<a1.hc * T + k2_blocks, QWEN4_HC_K1_THREADS, 0, stream>>>(a1, a2, no_tpx);
     } else {
-        qwen4_hc_k1_k2_dp4a<T, false><<<a1.hc * T + k2_blocks, QWEN4_HC_K1_THREADS, 0, stream>>>(a1, a2);
+        qwen4_hc_k1_k2_dp4a<T, false><<<a1.hc * T + k2_blocks, QWEN4_HC_K1_THREADS, 0, stream>>>(a1, a2, no_tpx);
     }
 }
 
@@ -1279,7 +1443,8 @@ static void qwen4_hc_k2_launch(const ggml_cgraph * cgraph, const qwen4_hc_span &
 // layout, gamma is shared). Returns the nodes to skip after i, 0 if refused.
 static int qwen4_hc_fuse_k1(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i,
         bool (*check_ranges)(const ggml_cgraph *, int, int, const int *, int),
-        const qwen4_hc_reduction * red, const ggml_tensor * const * red_ins = nullptr, int n_red_ins = 0) {
+        const qwen4_hc_reduction * red, const ggml_tensor * const * red_ins = nullptr, int n_red_ins = 0,
+        const ggml_tensor * tp_node = nullptr, const ggml_cuda_tp_xargs * tpx = nullptr) {
     cudaStream_t stream = ctx.stream();
     const ggml_tensor * post_n = cgraph->nodes[i + 3];
     const ggml_tensor * mul_n  = cgraph->nodes[i + 5];
@@ -1288,6 +1453,18 @@ static int qwen4_hc_fuse_k1(ggml_backend_cuda_context & ctx, ggml_cgraph * cgrap
         ins.insert(ins.end(), red_ins, red_ins + n_red_ins);
     } else {
         ins.push_back(post_n->src[0]);
+    }
+    if (tpx) {
+        // the exchange's input is read by K1's workgroups while others already write K1's outputs
+        GGML_ASSERT(tp_node && !red);
+        ins.push_back(tp_node->src[0]);
+        const int hc_ = (int) post_n->src[1]->ne[1];
+        const int ne0 = (int) post_n->src[1]->ne[0];
+        if (post_n->src[0] != tp_node || hc_ < 1 || ne0 % (8 * hc_) != 0 || ne0 / hc_ / 8 > QWEN4_HC_K1_THREADS ||
+                tp_node->src[0]->ne[0] != ne0 || ggml_nrows(tp_node->src[0]) != post_n->src[1]->ne[2] ||
+                ((uintptr_t) tpx->self & 15) != 0 || ((uintptr_t) tpx->dst & 15) != 0) {
+            return 0;
+        }
     }
     const ggml_tensor * res    = post_n->src[1];
     const ggml_tensor * outs[2] = { post_n, mul_n };
@@ -1329,6 +1506,21 @@ static int qwen4_hc_fuse_k1(ggml_backend_cuda_context & ctx, ggml_cgraph * cgrap
         qwen4_hc_k2_ranges_ok(cgraph, j, span2, check_ranges);
     const bool k2_dp4a = with_k2 && qwen4_hc_dp4a_mode() >= 1 &&
         cgraph->nodes[span2.idx[0]]->src[0]->type == GGML_TYPE_Q8_0 && n_embd % QK8_1 == 0;
+    if (tpx) {
+        // only the single K1 + K2 kernel takes the exchange: anything else leaves the exchange to its own kernel
+        if (!k2_dp4a || T > QWEN4_HC_MAX_TOKENS) {
+            return 0;
+        }
+        const qwen4_hc_k1_args a1c = {};
+        qwen4_hc_k1_args a1h = a1c;
+        a1h.hc = hc;
+        qwen4_hc_k2_args a2h = {};
+        a2h.n_a = (int) cgraph->nodes[span2.idx[0]]->src[0]->ne[1];
+        a2h.n_b = (int) cgraph->nodes[span2.idx[1]]->src[0]->ne[1];
+        if (!qwen4_hc_k1_k2_dp4a_single(a1h, a2h, T)) {
+            return 0;
+        }
+    }
     ggml_cuda_pool_alloc<half> xh(ctx.pool());
     ggml_cuda_pool_alloc<block_q8_1> xq8(ctx.pool());
     if (with_k2) {
@@ -1356,7 +1548,7 @@ static int qwen4_hc_fuse_k1(ggml_backend_cuda_context & ctx, ggml_cgraph * cgrap
             (float *) mm_a->data, (float *) silu->data, (int) x->ne[0], (int) mm_a->src[0]->ne[1],
             (int) mm_b->src[0]->ne[1], ggml_get_op_params_f32(sc, 0), ggml_get_op_params_f32(sc, 1) };
         if (k2_dp4a) {
-            qwen4_hc_k1_k2_dp4a_launch<QWEN4_HC_MAX_TOKENS>(a1, a2, T, stream);
+            qwen4_hc_k1_k2_dp4a_launch<QWEN4_HC_MAX_TOKENS>(a1, a2, T, stream, tpx);
         } else if (mm_a->src[0]->type == GGML_TYPE_BF16) {
             qwen4_hc_k1_k2_launch<QWEN4_HC_MAX_TOKENS, GGML_TYPE_BF16>(a1, a2, T, stream);
         } else {
@@ -1455,6 +1647,28 @@ int ggml_cuda_try_fuse_qwen4_hc(ggml_backend_cuda_context & ctx, ggml_cgraph * c
 
 bool ggml_cuda_qwen4_hc_k1_at(const ggml_cgraph * cgraph, int i) {
     return i + 5 < cgraph->n_nodes && cgraph->nodes[i]->op == GGML_OP_SCALE && qwen4_hc_match_k1(cgraph, i);
+}
+
+int ggml_cuda_qwen4_hc_fuse_tp_k1(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i,
+        bool (*check_ranges)(const ggml_cgraph *, int, int, const int *, int)) {
+    static const bool disabled = getenv("GGML_CUDA_DISABLE_QWEN4_HC") != nullptr;
+    const ggml_tensor * tp = cgraph->nodes[i];
+    if (disabled || tp->op != GGML_OP_TP_ADD_PEER) {
+        return 0;
+    }
+    int k1 = i + 1;
+    while (k1 < cgraph->n_nodes && qwen4_hc_is_view(cgraph->nodes[k1])) {
+        ++k1;
+    }
+    if (!ggml_cuda_qwen4_hc_k1_at(cgraph, k1) || cgraph->nodes[k1 + 3]->src[0] != tp) {
+        return 0;
+    }
+    ggml_cuda_tp_xargs x;
+    if (!ggml_cuda_tp_fusable(ctx, tp, &x)) {
+        return 0;
+    }
+    const int skip = qwen4_hc_fuse_k1(ctx, cgraph, k1, check_ranges, nullptr, nullptr, 0, tp, &x);
+    return skip > 0 ? (k1 - i) + skip : 0;
 }
 
 int ggml_cuda_qwen4_hc_fuse_reduction_k1(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int start, int k1,

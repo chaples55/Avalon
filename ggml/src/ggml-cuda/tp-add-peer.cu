@@ -1147,6 +1147,51 @@ static __global__ void tp_exchange_spin_1blk_q8_kernel(
     }
 }
 
+bool ggml_cuda_tp_fusable(ggml_backend_cuda_context & ctx, const ggml_tensor * dst, ggml_cuda_tp_xargs * out) {
+    static const bool fuse_on = getenv("GGML_TP_FUSE_K1") && atoi(getenv("GGML_TP_FUSE_K1")) != 0;
+    if (!fuse_on || !g_tp_mem || dst->op != GGML_OP_TP_ADD_PEER) {
+        return false;
+    }
+    const ggml_tensor * self = dst->src[0];
+    const int32_t self_idx = ggml_get_op_params_i32(dst, 0);
+    const int n_embd   = (int) self->ne[0];
+    const int n_tokens = (int) ggml_nrows(self);
+    static const bool fp16_all   = getenv("GGML_TP_FP16") && atoi(getenv("GGML_TP_FP16")) != 0;
+    static const bool dec_q8     = getenv("GGML_TP_DECODE_Q8") && atoi(getenv("GGML_TP_DECODE_Q8")) != 0;
+    static const bool one_blk    = !getenv("GGML_TP_SPIN_1BLK") || atoi(getenv("GGML_TP_SPIN_1BLK")) != 0;
+    static const bool force_spin = getenv("GGML_TP_FORCE_SPIN") && atoi(getenv("GGML_TP_FORCE_SPIN")) != 0;
+    static const uint64_t spin_cap_ms = getenv("GGML_TP_SPIN_CAP_MS") ? (uint64_t) atoll(getenv("GGML_TP_SPIN_CAP_MS")) : 15000ull;
+    if (self->type != GGML_TYPE_F32 || !ggml_is_contiguous(self) || (self_idx != 0 && self_idx != 1) ||
+            n_embd != g_tp_n_embd || n_tokens < 1 || n_tokens > 32 || n_tokens > g_tp_n_max ||
+            !fp16_all || dec_q8 || !one_blk || g_tp_pay == nullptr) {
+        return false;
+    }
+    bool is_capturing = false;
+#if defined(GGML_USE_HIP)
+    hipStreamCaptureStatus cap_st = hipStreamCaptureStatusNone;
+    is_capturing = hipStreamIsCapturing(ctx.stream(), &cap_st) == hipSuccess && cap_st != hipStreamCaptureStatusNone;
+#else
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    is_capturing = cudaStreamIsCapturing(ctx.stream(), &cap_st) == cudaSuccess && cap_st != cudaStreamCaptureStatusNone;
+#endif
+    if (!is_capturing && !force_spin) {
+        return false;   // the eager form waits on the host
+    }
+    out->self       = (const float *) self->data;
+    out->dst        = (float *) dst->data;
+    out->seq        = tp_seq_ptr();
+    out->pay        = g_tp_pay;
+    out->hdr        = (uint32_t *) tp_hdr_ptr();
+    out->n_max      = (int) g_tp_n_max;
+    out->self_idx   = self_idx;
+#if defined(GGML_USE_HIP)
+    out->wait_ticks = std::min<uint64_t>(tp_timeout_ms(), spin_cap_ms) * 100000ull;
+#else
+    out->wait_ticks = std::min<uint64_t>(tp_timeout_ms(), spin_cap_ms) * 1000000ull;
+#endif
+    return true;
+}
+
 void ggml_cuda_op_tp_add_peer(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * self = dst->src[0];
 

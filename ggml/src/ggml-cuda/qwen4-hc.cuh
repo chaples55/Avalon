@@ -27,6 +27,11 @@ void ggml_cuda_qwen4_hc_alloc_deps(const ggml_cgraph * cgraph, void (*add)(void 
 // Whether nodes i .. i + 5 are the combine + grouped norm run that ggml_cuda_try_fuse_qwen4_hc fuses (K1)
 bool ggml_cuda_qwen4_hc_k1_at(const ggml_cgraph * cgraph, int i);
 
+// Tier 3.1 (GGML_TP_FUSE_K1=1): the decode exchange at node i (GGML_OP_TP_ADD_PEER) run by the K1 + K2 kernel of
+// the combine that reads it. Returns the nodes to skip after i, 0 if not fused (the exchange then runs alone).
+int ggml_cuda_qwen4_hc_fuse_tp_k1(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i,
+        bool (*check_ranges)(const ggml_cgraph *, int, int, const int *, int));
+
 // The weighted reduction of a MoE block (nodes start .. k1 - 1, its last node the block output) computed by the K1
 // that reads it at k1: one kernel. Returns the nodes to skip after start, 0 if not fused.
 int ggml_cuda_qwen4_hc_fuse_reduction_k1(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int start, int k1,
