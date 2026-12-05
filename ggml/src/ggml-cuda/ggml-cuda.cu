@@ -4201,6 +4201,23 @@ static void ggml_cuda_bounce_pinned_copy(ggml_backend_cuda_context * cuda_ctx, c
     }
 }
 
+// GGML_CUDA_SET_SMALL=1 (Tier 3.3a): an asynchronous set of a few bytes (the indexer's changed cell positions before a
+// decode graph: 4 - 20 bytes) as a kernel with the bytes in its arguments, on the compute stream: stream-ordered, no
+// wait, and no host buffer that must outlive the call. The synchronous DMA below costs ~35 us a graph (MTP draft pass).
+#define GGML_CUDA_SET_SMALL_MAX 256
+struct ggml_cuda_set_small_payload {
+    uint8_t b[GGML_CUDA_SET_SMALL_MAX];
+};
+static __global__ void k_ggml_cuda_set_small(uint8_t * __restrict__ dst, const ggml_cuda_set_small_payload p, int n) {
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        dst[i] = p.b[i];
+    }
+}
+static bool ggml_cuda_set_small_on() {
+    static const bool on = getenv("GGML_CUDA_SET_SMALL") && atoi(getenv("GGML_CUDA_SET_SMALL")) != 0;
+    return on;
+}
+
 static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
@@ -4211,6 +4228,19 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
     if (ggml_cuda_pinned_overruns(data, size)) {
         ggml_cuda_bounce_pinned_copy(cuda_ctx, (char *) tensor->data + offset, 0, (const char *) data, 0, size, 1, size);
         return;
+    }
+
+    if (size > 0 && size <= GGML_CUDA_SET_SMALL_MAX && ggml_cuda_set_small_on()) {
+        cudaStreamCaptureStatus cs0 = cudaStreamCaptureStatusNone;
+        ggml_cuda_set_device(cuda_ctx->device);
+        if (cudaStreamIsCapturing(cuda_ctx->stream(), &cs0) == cudaSuccess && cs0 == cudaStreamCaptureStatusNone) {
+            ggml_cuda_set_small_payload p;
+            memcpy(p.b, data, size);
+            k_ggml_cuda_set_small<<<1, 64, 0, cuda_ctx->stream()>>>((uint8_t *) tensor->data + offset, p, (int) size);
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+        (void) cudaGetLastError();
     }
 
 #if defined(GGML_USE_HIP)
