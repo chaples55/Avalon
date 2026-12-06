@@ -1,5 +1,6 @@
 #include <vector>
 #include "norm.cuh"
+#include "qwen4-hc.cuh"
 #include "convert.cuh"
 #include "norm-gate-body.cuh"
 #include "mk.cuh"
@@ -759,6 +760,7 @@ struct rms_norm_inject_post {
     // the streams as FP16 in the first half of their tensor's memory: x (the residual read) and dst (the combined streams
     // written); their readers are this kernel and the hc gate + mix one (ggml-cuda.cu, g_hc_res16)
     bool x16 = false, dst16 = false;
+    bool wq_repacked = false; // F2.2: wq is in K2 repacked layout ([n_out, nb, 32B qs] + [n_out, nb, half d])
 };
 
 template <int block_size, int n_out, bool post = false>
@@ -835,11 +837,26 @@ static __global__ void __launch_bounds__(block_size) rms_norm_mul_inject_f32(
             const int kq = k % QK8_0;
 #pragma unroll
             for (int o = 0; o < n_out; o++) {
-                const block_q8_0 * b = wq + o*wq_s1 + kb;
-                const float d = __half2float(b->d);
-                // the block is 34 bytes: its codes are 2-byte aligned only, read them one by one
-                const int8_t * q = b->qs + kq;
-                acc[o] += d * (r.x*q[0] + r.y*q[1] + r.z*q[2] + r.w*q[3]);
+                float d;
+                int8_t q0, q1, q2, q3;
+                if (pp.wq_repacked) {
+                    const size_t gidx = (size_t) o * wq_s1 + kb;
+                    const int8_t * qs_base = (const int8_t *) wq;
+                    const half   * ds_base = (const half *) (qs_base + (size_t) n_out * wq_s1 * QK8_0);
+                    d = __half2float(ds_base[gidx]);
+                    const int q4 = *(const int *) (qs_base + gidx * QK8_0 + kq);
+                    q0 = (int8_t) (q4      );
+                    q1 = (int8_t) (q4 >>  8);
+                    q2 = (int8_t) (q4 >> 16);
+                    q3 = (int8_t) (q4 >> 24);
+                } else {
+                    const block_q8_0 * b = wq + o*wq_s1 + kb;
+                    d = __half2float(b->d);
+                    // the block is 34 bytes: its codes are 2-byte aligned only, read them one by one
+                    const int8_t * q = b->qs + kq;
+                    q0 = q[0]; q1 = q[1]; q2 = q[2]; q3 = q[3];
+                }
+                acc[o] += d * (r.x*q0 + r.y*q1 + r.z*q2 + r.w*q3);
             }
         }
         __syncthreads();   // s_sum is reused by the next reduction
@@ -897,6 +914,9 @@ void ggml_cuda_op_rms_norm_mul_inject(ggml_backend_cuda_context & ctx, const ggm
     }
     const ggml_tensor * w  = mul->src[0] == rms_norm ? mul->src[1] : mul->src[0];
     const ggml_tensor * wq = mm->src[0];
+    ggml_cuda_hc_repack_info hc_ri;
+    pp.wq_repacked = ggml_cuda_hc_repack_lookup(ctx.device, wq->data, &hc_ri) &&
+        hc_ri.kind == GGML_CUDA_HC_REPACK_K2 && hc_ri.ne1 == wq->ne[1];
     float eps = 0.0f;
     memcpy(&eps, rms_norm->op_params, sizeof(float));
     constexpr int block_size = 1024;

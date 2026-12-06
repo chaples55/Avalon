@@ -14,6 +14,7 @@
 // read). GGML_CUDA_HC_UPMIX_NT=256: the kernel above.
 
 #include "common.cuh"
+#include "qwen4-hc.cuh"
 #include "ggml-backend-impl.h"
 
 #include <cstdlib>
@@ -68,6 +69,7 @@ struct mix_args {
     float * out; int64_t out_tok;           // [T][n_embd]
     int T, K, n_embd;
     float scale;
+    bool repacked = false; // F2.2: W is in K3 repacked layout ([n_embd/32, 4, nb, 2, 32 x int4] + ds)
 };
 
 __global__ void __launch_bounds__(256) k_hc_upmix(const mix_args a) {
@@ -88,6 +90,21 @@ __global__ void __launch_bounds__(256) k_hc_upmix(const mix_args a) {
         u4 * wdst = (u4 *) &wt[ur][32*uj];
         uint32_t raw[9];
         auto load = [&](const int s) {
+            if (a.repacked) {
+                const int nb = K / 32;
+                const int c = ur & 3;
+                const int e = d0 + (ur >> 2);
+                const size_t blk = ((size_t) (e >> 5) * 4 + c) * nb + (2*s + uj);
+                const int elane = e & 31;
+                const u4 * qs_base = (const u4 *) a.W;
+                const uint16_t * ds_base = (const uint16_t *) (a.W + (size_t) NE * 4 * nb * 32);
+                const u4 w0 = qs_base[blk * 64 + 0  + elane];
+                const u4 w1 = qs_base[blk * 64 + 32 + elane];
+                raw[0] = w0.x; raw[1] = w0.y; raw[2] = w0.z; raw[3] = w0.w;
+                raw[4] = w1.x; raw[5] = w1.y; raw[6] = w1.z; raw[7] = w1.w;
+                raw[8] = ds_base[blk * 32 + elane];
+                return;
+            }
             const uint8_t * bp = wrow + s*68;
 #pragma unroll
             for (int k = 0; k < 8; k++) raw[k] = ld32(bp + 2 + 4*k);
@@ -224,7 +241,7 @@ __global__ void k_hc_lo_f16(const float * __restrict__ lo, const int64_t lo_tok,
 constexpr int ULD = 328;   // halves per LDS row of W_up: K = 320 + 8
 // MODE: 0 the normalized streams read, 1 lazy from F32 streams, 2 lazy from FP16 streams; a template, not a.lazy and
 // a.res16: with the three epilogues in one kernel the 512-thread bound of 127 registers no longer holds them (5.8 ms)
-template <int NT, int MODE>
+template <int NT, int MODE, bool REPACK = false>
 __global__ void __launch_bounds__(NT) k_hc_upmix2(const mix_args a) {
     constexpr int K = 320;
     const int NE = a.n_embd;
@@ -233,13 +250,32 @@ __global__ void __launch_bounds__(NT) k_hc_upmix2(const mix_args a) {
     // the column tiles fastest: the blocks in flight share their tokens, whose streams the epilogue reads
     const int t0 = blockIdx.y*(NT/2) + 16*wave, d0 = blockIdx.x*16;
     for (int i = tid; i < 64*(K/32); i += NT) {
-        const int rr = i/(K/32), q = i%(K/32), c = rr/16, dd = rr%16;
-        const uint8_t * bp = a.W + (int64_t) (c*NE + d0 + dd)*a.row_bytes + q*34;
-        const _Float16 d = __builtin_bit_cast(_Float16, (uint16_t) ld16(bp));
-        const h2 sc = {d, d};
+        const int dd = REPACK ? (i & 15) : ((i/(K/32)) & 15);
+        const int q  = REPACK ? ((i >> 4) % (K/32)) : (i % (K/32));
+        const int c  = REPACK ? ((i >> 4) / (K/32)) : ((i/(K/32)) >> 4);
+        const int rr = c*16 + dd;
         uint32_t hw[16];
+        if constexpr (REPACK) {
+            const int e = d0 + dd;
+            const size_t blk = ((size_t) (e >> 5) * 4 + c) * (K/32) + q;
+            const int elane = e & 31;
+            const u4 * qs_base = (const u4 *) a.W;
+            const _Float16 * ds_base = (const _Float16 *) (a.W + (size_t) NE * 4 * (K/32) * 32);
+            const _Float16 d = ds_base[blk * 32 + elane];
+            const h2 sc = {d, d};
+            const u4 w0 = qs_base[blk * 64 + 0  + elane];
+            const u4 w1 = qs_base[blk * 64 + 32 + elane];
+            conv4(w0.x, sc, hw[0],  hw[1]);  conv4(w0.y, sc, hw[2],  hw[3]);
+            conv4(w0.z, sc, hw[4],  hw[5]);  conv4(w0.w, sc, hw[6],  hw[7]);
+            conv4(w1.x, sc, hw[8],  hw[9]);  conv4(w1.y, sc, hw[10], hw[11]);
+            conv4(w1.z, sc, hw[12], hw[13]); conv4(w1.w, sc, hw[14], hw[15]);
+        } else {
+            const uint8_t * bp = a.W + (int64_t) (c*NE + d0 + dd)*a.row_bytes + q*34;
+            const _Float16 d = __builtin_bit_cast(_Float16, (uint16_t) ld16(bp));
+            const h2 sc = {d, d};
 #pragma unroll
-        for (int k = 0; k < 8; k++) conv4(ld32(bp + 2 + 4*k), sc, hw[2*k], hw[2*k + 1]);
+            for (int k = 0; k < 8; k++) conv4(ld32(bp + 2 + 4*k), sc, hw[2*k], hw[2*k + 1]);
+        }
         u4 * dst = (u4 *) &sW[rr][32*q];
 #pragma unroll
         for (int k = 0; k < 4; k++) dst[k] = u4{hw[4*k], hw[4*k + 1], hw[4*k + 2], hw[4*k + 3]};
@@ -463,6 +499,9 @@ void ggml_cuda_hc_upmix(ggml_backend_cuda_context & ctx, const ggml_tensor * mm,
     a.out = (float *) pre->data; a.out_tok = (int64_t) (pre->nb[1]/sizeof(float));
     a.T = (int) T; a.K = (int) K; a.n_embd = (int) n_embd;
     a.scale = ggml_get_op_params_f32(pre, 0);
+    ggml_cuda_hc_repack_info hc_ri;
+    a.repacked = ggml_cuda_hc_repack_lookup(ctx.device, w->data, &hc_ri) &&
+        hc_ri.kind == GGML_CUDA_HC_REPACK_K3 && hc_ri.ne0 == K && hc_ri.n_embd == n_embd && hc_ri.hc == 4;
     static const int nt = getenv("GGML_CUDA_HC_UPMIX_NT") ? atoi(getenv("GGML_CUDA_HC_UPMIX_NT")) : 512;
     // lo as FP16 in the memory of the product's own result, which no kernel writes (the gate stays in the accumulators)
     // and which lives until the mix that reads it
@@ -478,12 +517,20 @@ void ggml_cuda_hc_upmix(ggml_backend_cuda_context & ctx, const ggml_tensor * mm,
         a.lo16 = (const _Float16 *) lo16_t->data;
         k_hc_lo_f16<<<(unsigned) T, 160, 0, stream>>>(a.lo, a.lo_tok, (_Float16 *) lo16_t->data, (int) K);
         const dim3 grid((unsigned) (n_embd/16), (unsigned) ((T + 255)/256));
-        if (!a.lazy) {
-            k_hc_upmix2<512, 0><<<grid, 512, 0, stream>>>(a);
+        if (a.repacked) {
+            if (!a.lazy) {
+                k_hc_upmix2<512, 0, true><<<grid, 512, 0, stream>>>(a);
+            } else if (!a.res16) {
+                k_hc_upmix2<512, 1, true><<<grid, 512, 0, stream>>>(a);
+            } else {
+                k_hc_upmix2<512, 2, true><<<grid, 512, 0, stream>>>(a);
+            }
+        } else if (!a.lazy) {
+            k_hc_upmix2<512, 0, false><<<grid, 512, 0, stream>>>(a);
         } else if (!a.res16) {
-            k_hc_upmix2<512, 1><<<grid, 512, 0, stream>>>(a);
+            k_hc_upmix2<512, 1, false><<<grid, 512, 0, stream>>>(a);
         } else {
-            k_hc_upmix2<512, 2><<<grid, 512, 0, stream>>>(a);
+            k_hc_upmix2<512, 2, false><<<grid, 512, 0, stream>>>(a);
         }
         CUDA_CHECK(cudaGetLastError());
         return;

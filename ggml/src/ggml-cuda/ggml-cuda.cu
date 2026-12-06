@@ -1041,6 +1041,7 @@ static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
     // GGML_CUDA_DRAFT_HEAD_SCREEN: the screening copy of a head in this buffer (mmvq.cu)
     ggml_cuda_head_screen_release(ctx->dev_ptr, buffer->size);
+    ggml_cuda_qwen4_hc_repack_release(ctx->device, ctx->dev_ptr, buffer->size);
     delete ctx;
 }
 
@@ -3140,6 +3141,38 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         ctx.mmq_scratch_last = nullptr;
         ggml_cuda_dense_f16(src0, src1, dst, (char *) scratch_t->data, ggml_nbytes(scratch_t), ctx.stream(), ctx.x16_p);
         ctx.x16_mm = nullptr;
+        return;
+    }
+
+    // F2.2: Any non-fused reader of an in-place repacked HC Q8_0 weight (prefill or unfused small batch)
+    ggml_cuda_hc_repack_info hc_ri;
+    if (src0->type == GGML_TYPE_Q8_0 && ggml_cuda_hc_repack_lookup(ctx.device, src0->data, &hc_ri)) {
+        const int cc = ggml_cuda_info().devices[ctx.device].cc;
+        if (ggml_cuda_dense_f16_applies(cc, src0, src1, dst)) {
+            const ggml_tensor * scratch_t = dst->src[GGML_SCHED_SCRATCH_SRC];
+            const size_t w16_min = ggml_cuda_dense_f16_min_bytes(src0);
+            const bool   in_scratch = scratch_t && scratch_t->data && ggml_nbytes(scratch_t) >= w16_min &&
+                (uintptr_t) scratch_t->data % 16 == 0;
+            ggml_cuda_pool_alloc<char> w16_pool(ctx.pool());
+            const size_t w16_bytes = in_scratch ? ggml_nbytes(scratch_t) : (size_t) ne01*ne00*sizeof(half);
+            char * w16 = in_scratch ? (char *) scratch_t->data : w16_pool.alloc(w16_bytes);
+            ctx.mmq_scratch_last = nullptr;
+            ggml_cuda_dense_f16(src0, src1, dst, w16, w16_bytes, ctx.stream());
+            return;
+        }
+        ggml_cuda_pool_alloc<half> w16_buf(ctx.pool(), (size_t) ne00 * ne01);
+        ggml_cuda_hc_dequant_rows_f16(src0->data, hc_ri, 0, ne01, w16_buf.get(), ctx.stream());
+        ggml_tensor w16_t = *src0;
+        w16_t.type     = GGML_TYPE_F16;
+        w16_t.data     = w16_buf.get();
+        w16_t.buffer   = nullptr;
+        w16_t.view_src = nullptr;
+        w16_t.nb[0]    = sizeof(half);
+        w16_t.nb[1]    = (size_t) ne00 * sizeof(half);
+        w16_t.nb[2]    = (size_t) ne01 * w16_t.nb[1];
+        w16_t.nb[3]    = (size_t) ne02 * w16_t.nb[2];
+        ctx.mmq_scratch_last = nullptr;
+        ggml_cuda_mul_mat(ctx, &w16_t, src1, dst);
         return;
     }
 
@@ -9338,6 +9371,9 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 #endif // USE_CUDA_GRAPH
 
     if (use_cuda_graph && cuda_graph_update_required) {
+        // F2.2: Perform any one-time in-place HC Q8_0 repacks BEFORE entering graph capture
+        ggml_cuda_qwen4_hc_prepare_repack(*cuda_ctx, cgraph);
+
         // Start CUDA graph capture
         {
             std::lock_guard<std::mutex> lock(ggml_cuda_lock);
