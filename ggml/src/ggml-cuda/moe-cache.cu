@@ -13193,7 +13193,8 @@ static moe_hosted_layer * moe_hosted_register(moe_hosted_state & st, moe_cache_d
 // no node between the block and it writes where its result goes (ggml-alloc may give that memory to an earlier tensor).
 // GGML_CUDA_MOE_SGATE=0: computed by its own node
 static moe_sgate_args moe_sgate_find(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i,
-                                     const ggml_tensor * act, const ggml_tensor * down, int n_tokens) {
+                                     const ggml_tensor * act, const ggml_tensor * down, int n_tokens,
+                                     bool multi_stream) {
     static const bool on = !getenv("GGML_CUDA_MOE_SGATE") || atoi(getenv("GGML_CUDA_MOE_SGATE")) != 0;
     const int64_t n_embd = act->ne[0];
     if (!on || n_tokens > MOE_SGATE_MAX_COLS || n_embd % 2 != 0) {
@@ -13242,16 +13243,30 @@ static moe_sgate_args moe_sgate_find(ggml_backend_cuda_context & ctx, const ggml
         for (int k = g + 1; k <= g + 3 && k < cgraph->n_nodes; k++) {
             next_reads = next_reads || reads_down(cgraph->nodes[k]);
         }
-        const char * d0 = (const char *) node->data;
-        const char * d1 = d0 + ggml_nbytes(node);
         bool clash = false;
-        for (int k = i + 4; k < g && !clash; k++) {
-            const ggml_tensor * t = cgraph->nodes[k];
-            const char * t0 = (const char *) t->data;
-            clash = t0 && t0 < d1 && d0 < t0 + ggml_nbytes(t);
+        if (multi_stream) {
+            // on a single in-order stream (!side && !side4), nodes i+4..g-1 all complete strictly before k_moe_hosted_merge
+            // launches at g+1, so memory reuse with dead shexp intermediates is safe; only multi-stream can race
+            const char * d0 = (const char *) node->data;
+            const char * d1 = d0 + ggml_nbytes(node);
+            for (int k = i + 4; k < g && !clash; k++) {
+                const ggml_tensor * t = cgraph->nodes[k];
+                const char * t0 = (const char *) t->data;
+                clash = t0 && t0 < d1 && d0 < t0 + ggml_nbytes(t);
+            }
         }
         if (!next_reads || clash) {
+            static std::atomic<int> diag_miss{0};
+            if (diag_miss.fetch_add(1, std::memory_order_relaxed) < 3) {
+                fprintf(stderr, "[moe-cache] sgate miss: g-i=%d next_reads=%d clash=%d multi=%d nt=%d\n",
+                        g - i, (int) next_reads, (int) clash, (int) multi_stream, n_tokens);
+            }
             return {};
+        }
+        static std::atomic<int> diag_hit{0};
+        if (diag_hit.fetch_add(1, std::memory_order_relaxed) == 0) {
+            fprintf(stderr, "[moe-cache] sgate fused into k_moe_hosted_merge (g-i=%d multi=%d nt=%d)\n",
+                    g - i, (int) multi_stream, n_tokens);
         }
         ctx.absorbed.insert(node);
         moe_sgate_args a;
@@ -15628,7 +15643,7 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
         GGML_ASSERT(sx_on);
         side_kernels = true;
     }
-    const moe_sgate_args sg = moe_sgate_find(ctx, cgraph, i, act, down, (int) n_tokens);
+    const moe_sgate_args sg = moe_sgate_find(ctx, cgraph, i, act, down, (int) n_tokens, side || side4);
     if (side4 && !side_kernels) {
         k_side_wait<<<1, 1, 0, stream1>>>(d_side, 1);   // one pause (~3 us) between two reads of the counter
         if (sx.gate && d_act8) {

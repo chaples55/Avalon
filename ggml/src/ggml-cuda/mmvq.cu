@@ -1945,11 +1945,27 @@ static __device__ __forceinline__ void mmvq_half_dots(
         const int kbx = c / lanes_per_block;
         const int kqs = vdr * (c % lanes_per_block);
         const int kby = kbx * (qk/QK8_1);
+        if constexpr (type == GGML_TYPE_IQ4_KS) {
+            // decode each weight block once and share across all nc grouped columns (sequential w0/w1 keeps VGPRs low)
+            const iq4_ks_decoded d0 = iq4_ks_decode(w0, row_off + kbx, kqs);
 #pragma unroll
-        for (int j = 0; j < nc; ++j) {
-            acc[j] += mmvq_half_dot<type, smem_grid>(w0, &y[j][kby], row_off + kbx, kqs, grid);
+            for (int j = 0; j < nc; ++j) {
+                acc[j] += vec_dot_iq4_ks_decoded(d0, &y[j][kby], kqs);
+            }
             if constexpr (two) {
-                acc_g[j] += mmvq_half_dot<type, smem_grid>(w1, &y[j][kby], row_off + kbx, kqs, grid);
+                const iq4_ks_decoded d1 = iq4_ks_decode(w1, row_off + kbx, kqs);
+#pragma unroll
+                for (int j = 0; j < nc; ++j) {
+                    acc_g[j] += vec_dot_iq4_ks_decoded(d1, &y[j][kby], kqs);
+                }
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < nc; ++j) {
+                acc[j] += mmvq_half_dot<type, smem_grid>(w0, &y[j][kby], row_off + kbx, kqs, grid);
+                if constexpr (two) {
+                    acc_g[j] += mmvq_half_dot<type, smem_grid>(w1, &y[j][kby], row_off + kbx, kqs, grid);
+                }
             }
         }
     }
@@ -2425,15 +2441,15 @@ static void mul_mat_vec_q_moe_entries_launch(
         // (2 pairs); RDNA3 (one-warp blocks: the grid copied for 2 rows) a warp per 2 rows
 #if defined(GGML_USE_HIP)
         // RDNA3, gubench (3 tokens, 25 experts, weights cold): half-warp rows -0.8 us for IQ3_KS, -1.1 for IQ3_K, +1.0 for
-        // IQ2_S (19 Nov.); 8 lanes per row (GU_MODE=3) +3.5 us for all three
-        constexpr int gu_mode_default = type == GGML_TYPE_IQ3_KS || type == GGML_TYPE_IQ3_K ? 1 : 0;
+        // IQ2_S (19 Nov.); 8 lanes per row (GU_MODE=3) +3.5 us for all three; IQ4_KS uses half-warp rows (matches MOE_GU_DOWN_CASES)
+        constexpr int gu_mode_default = type == GGML_TYPE_IQ3_KS || type == GGML_TYPE_IQ3_K || type == GGML_TYPE_IQ4_KS ? 1 : 0;
 #else
         constexpr int gu_mode_default = 1;
 #endif
         static const int gu_mode = getenv("GGML_CUDA_MOE_GU_MODE") ? atoi(getenv("GGML_CUDA_MOE_GU_MODE")) : gu_mode_default;
         static const bool smem_grid = getenv("GGML_CUDA_MOE_SMEM_GRID") ? atoi(getenv("GGML_CUDA_MOE_SMEM_GRID")) != 0 : gu_mode_default != 0;
         constexpr bool half_types = type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ3_K || type == GGML_TYPE_IQ3_KS ||
-                                    type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ3_XXS;
+                                    type == GGML_TYPE_IQ4_KS || type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ3_XXS;
         if constexpr (half_types && has_gate) {
             if (grouped && (gu_mode == 1 || gu_mode == 2 || gu_mode == 3) && warp_size == 32) {
                 const int rpw = gu_mode == 2 ? 1 : gu_mode == 3 ? 4 : 2;
@@ -3493,7 +3509,7 @@ bool ggml_cuda_moe_cache_mmv_gu_down(
     // up / gate as the separate launch would take it (mul_mat_vec_q_moe_entries_launch's defaults): half-warp rows (gu_mode 1,
     // grid not in shared memory) or a warp per 2 rows (gu_mode 0, no prefetch variant)
 #if defined(GGML_USE_HIP)
-    const int gu_mode_default = gtype == GGML_TYPE_IQ3_KS || gtype == GGML_TYPE_IQ3_K ? 1 : 0;
+    const int gu_mode_default = gtype == GGML_TYPE_IQ3_KS || gtype == GGML_TYPE_IQ3_K || gtype == GGML_TYPE_IQ4_KS ? 1 : 0;
 #else
     const int gu_mode_default = 1;
 #endif

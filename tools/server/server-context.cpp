@@ -350,7 +350,7 @@ struct server_slot {
 
     server_prompt prompt;
 
-    bool prompt_save(server_prompt_cache & prompt_cache, int lcp_incoming = -1) const {
+    bool prompt_save(server_prompt_cache & prompt_cache, common_speculative * spec = nullptr, int lcp_incoming = -1) const {
         if (prompt.tokens.size() == 0) {
             return false;
         }
@@ -376,14 +376,20 @@ struct server_slot {
         if (ctx_dft) {
             llama_state_seq_get_data_ext(ctx_dft, cur->data.drft.data(), cur_size_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE);
         }
+        if (spec) {
+            common_speculative_get_state(spec, id, cur->data.spec);
+        }
 
         return true;
     }
 
-    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens) {
-        bool res = prompt_cache.load(prompt, tokens, ctx_tgt, ctx_dft, id);
+    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, common_speculative * spec = nullptr) {
+        std::vector<uint8_t> data_spec;
+        bool res = prompt_cache.load(prompt, tokens, ctx_tgt, ctx_dft, id, spec ? &data_spec : nullptr);
         if (!res) {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
+        } else if (spec && !data_spec.empty()) {
+            common_speculative_set_state(spec, id, data_spec);
         }
 
         return res;
@@ -1941,9 +1947,9 @@ private:
                 const int64_t t_start = ggml_time_us();
 
                 const int lcp_incoming = (int) ret->prompt.tokens.get_common_prefix(task.tokens);
-                ret->prompt_save(*prompt_cache, lcp_incoming);
+                ret->prompt_save(*prompt_cache, spec.get(), lcp_incoming);
 
-                if (!ret->prompt_load(*prompt_cache, task.tokens)) {
+                if (!ret->prompt_load(*prompt_cache, task.tokens, spec.get())) {
                     ret->prompt_clear();
                 }
 
@@ -3047,7 +3053,7 @@ private:
                             if (!slot.is_processing()) {
                                 SLT_TRC(slot, "%s", "saving idle slot to prompt cache\n");
 
-                                if (slot.prompt_save(*prompt_cache)) {
+                                if (slot.prompt_save(*prompt_cache, spec.get())) {
                                     SLT_DBG(slot, "%s", "__TEST_TAG_CACHE_IDLE_SLOT__\n");
                                     prompt_cache->update();
                                 }

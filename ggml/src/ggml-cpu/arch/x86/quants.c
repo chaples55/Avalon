@@ -4105,24 +4105,24 @@ void ggml_vec_dot_iq4_ks_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const v
     float sumf = 0;
     for (int ibl = 0; ibl < nb; ++ibl) {
         const float d = x[ibl].d;
-        int32_t sumi = 0;
+        __m256i sumi_v = _mm256_setzero_si256();
         for (int ib32 = 0; ib32 < QK_K/32; ++ib32) {
             const uint8_t sb = x[ibl].scales[ib32];
             const __m128i tab = (sb & 1) ? vs : vn;
-            const int ls = (int)(sb & 254) - 127;
+            const __m256i ls_v = _mm256_set1_epi32((int)(sb & 254) - 127);
             const __m128i qs = _mm_loadu_si128((const __m128i *) (x[ibl].qs + 16*ib32));
             const __m128i v_lo = _mm_shuffle_epi8(tab, _mm_and_si128(qs, m4));
             const __m128i v_hi = _mm_shuffle_epi8(tab, _mm_and_si128(_mm_srli_epi16(qs, 4), m4));
-            const __m256i v  = MM256_SET_M128I(v_hi, v_lo);
-            const __m256i q8 = _mm256_loadu_si256((const __m256i *) (y[ibl].qs + 32*ib32));
+            const int8_t * yq = y[ibl].qs + 32*ib32;
             const __m256i p = _mm256_add_epi32(
-                    _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm256_castsi256_si128(v)),
-                                      _mm256_cvtepi8_epi16(_mm256_castsi256_si128(q8))),
-                    _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm256_extracti128_si256(v, 1)),
-                                      _mm256_cvtepi8_epi16(_mm256_extracti128_si256(q8, 1))));
-            sumi += ls * hsum_i32_8(p);
+                    _mm256_madd_epi16(_mm256_cvtepi8_epi16(v_lo),
+                                      _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *) (yq)))),
+                    _mm256_madd_epi16(_mm256_cvtepi8_epi16(v_hi),
+                                      _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *) (yq + 16)))));
+            // max |lane(p)| <= 4*127*127 = 64,516; *127 * 8 <= 65.5M << 2^31-1 (exact int32)
+            sumi_v = _mm256_add_epi32(sumi_v, _mm256_mullo_epi32(p, ls_v));
         }
-        sumf += d * y[ibl].d * sumi;
+        sumf += d * y[ibl].d * hsum_i32_8(sumi_v);
     }
     *s = sumf;
 #else
