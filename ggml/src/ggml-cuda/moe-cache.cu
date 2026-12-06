@@ -8297,11 +8297,19 @@ struct moe_hosted_state {
     uint64_t tail_fast_layers = 0, tail_rows = 0;
     uint64_t sync_calls = 0;
     uint64_t sync_layers = 0;
+    uint64_t patch_calls = 0;
+    uint64_t patch_entries = 0;
+    uint64_t guest_fast_layers = 0;
+    uint64_t grace_passes = 0;
+    uint64_t partial_layers = 0;
+    uint64_t partial_rows = 0;
     bool fast_logged = false;
     // GGML_CUDA_MOE_SPLIT_ADAPT: warm decode runs a graph captured without the MOE_SPLIT kernels (144 launches a step that do
     // nothing when every layer hits); cold (right after a long prompt) the SPLIT graph moves CPU rows to the GPU
     std::atomic<bool> nosplit_pass{false};   // the graph running now has no MOE_SPLIT kernels (its fast layers)
     std::atomic<bool> nosplit_mode{false};   // the variant the next compute call picks
+    std::atomic<int>  adapt_grace{0};        // post-prefill grace passes: leave EMA/variant alone while admissions warm
+    int64_t last_fast_us = 0;
     double fast_ema = -1.0;
     uint64_t ema_fast0 = 0, ema_slow0 = 0;
 };
@@ -8338,6 +8346,41 @@ static bool moe_gpu_fast_stats_on() {
 static bool moe_split_adapt_guest_fix() {
     static const bool on = !getenv("GGML_CUDA_MOE_SPLIT_ADAPT_GUEST_FIX") || atoi(getenv("GGML_CUDA_MOE_SPLIT_ADAPT_GUEST_FIX")) != 0;
     return on;
+}
+// F2.1: split-adapt grace window (52113bce3) & partial-hit fast path (6619d3bae unified w/ Stage A GPU tail skip)
+static int moe_split_adapt_grace() {
+    static const int n = getenv("GGML_CUDA_MOE_SPLIT_ADAPT_GRACE") ? std::max(0, atoi(getenv("GGML_CUDA_MOE_SPLIT_ADAPT_GRACE"))) : 24;
+    return n;
+}
+static int64_t moe_split_adapt_grace_gap_us() {
+    static const int64_t n = getenv("GGML_CUDA_MOE_SPLIT_ADAPT_GRACE_GAP_MS") ? (int64_t) atoi(getenv("GGML_CUDA_MOE_SPLIT_ADAPT_GRACE_GAP_MS")) * 1000 : 250000;
+    return n;
+}
+static int moe_split_adapt_grace_tok() {
+    static const int n = getenv("GGML_CUDA_MOE_SPLIT_ADAPT_GRACE_TOK") ? std::max(1, atoi(getenv("GGML_CUDA_MOE_SPLIT_ADAPT_GRACE_TOK"))) : 16;
+    return n;
+}
+static int moe_partial_hit_max() {
+    static const int n = getenv("GGML_CUDA_MOE_PARTIAL_HIT") ? std::max(0, atoi(getenv("GGML_CUDA_MOE_PARTIAL_HIT"))) : 2;
+    return n;
+}
+static bool moe_guest_fast_on() {
+    static const bool on = getenv("GGML_CUDA_MOE_GUEST_FAST") && atoi(getenv("GGML_CUDA_MOE_GUEST_FAST")) != 0;
+    return on;
+}
+static bool moe_shadow_patch_on() {
+    static const bool on = !getenv("GGML_CUDA_MOE_SHADOW_PATCH") || atoi(getenv("GGML_CUDA_MOE_SHADOW_PATCH")) != 0;
+    return on;
+}
+struct moe_shadow_patch_batch {
+    uint64_t dst[64];
+    uint64_t val[64];
+    int32_t  n;
+};
+static __global__ void k_moe_shadow_patch(moe_shadow_patch_batch batch) {
+    if ((int) threadIdx.x < batch.n) {
+        *(uint64_t *) batch.dst[threadIdx.x] = batch.val[threadIdx.x];
+    }
 }
 struct moe_shadow_sync_batch {
     uint64_t src[8];
@@ -9092,7 +9135,7 @@ static __global__ void k_moe_hosted_enter(const float * act, float * h_act, bloc
                                           block_q8_1 * d_act8, int64_t n_embd, int64_t padded_embd, bool host_list,
                                           const uint64_t * d_exp_addr, int n_expert,
                                           uint64_t role_off0, uint64_t role_off1, uint64_t role_off2, int32_t * m_hit_ids,
-                                          int tail_rank) {
+                                          int tail_rank, int partial_max) {
     if (side && !d_act8 && blockIdx.x == 0 && threadIdx.x == 0) {
 #if defined(GGML_USE_HIP)
         __hip_atomic_fetch_add(side, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
@@ -9273,62 +9316,83 @@ static __global__ void k_moe_hosted_enter(const float * act, float * h_act, bloc
         return;
     }
     const int rows = n_plan / 3;
+    bool partial = false;   // GGML_CUDA_MOE_PARTIAL_HIT: hits on GPU immediately, <= partial_max non-tail missed experts on CPU
     if (d_exp_addr) {
         ggml_cuda_fence_acquire_device();
         __shared__ int s_any_miss;
-        // GPU TAIL SKIP (tail_rank > 0): the rows' experts, and whether each row is a missed tail row (moe_hosted_tail_skip's
-        // rule: a missed expert whose every row sits at top-k position tail_rank or later); a layer whose only misses are
-        // tail rows stays fast, those rows' plan entries 0 (zero output, as the other TP rank's rows)
+        __shared__ int s_tail_miss;   // non-tail miss (counted when tail_on)
+        __shared__ int s_miss_exp;    // distinct non-tail missing experts
+        __shared__ int s_bad;         // out-of-range expert id -> slow path
+        __shared__ uint32_t s_mask[4];
         __shared__ int32_t s_ex[MOE_GPU_FAST_MAX_ROWS];
         __shared__ int     s_tail[MOE_GPU_FAST_MAX_ROWS];
-        __shared__ int     s_tail_miss;   // a missed row that is not a tail row (s_any_miss stays unwritten meanwhile)
-        const bool tail_on = tail_rank > 0 && rows <= MOE_GPU_FAST_MAX_ROWS;
+        const bool fast_rows = rows <= MOE_GPU_FAST_MAX_ROWS;
+        const bool tail_on   = tail_rank > 0 && fast_rows;
         if (threadIdx.x == 0) {
             s_any_miss  = 0;
             s_tail_miss = 0;
+            s_miss_exp  = 0;
+            s_bad       = 0;
+        }
+        if (threadIdx.x < 4) {
+            s_mask[threadIdx.x] = 0;
         }
         __syncthreads();
         for (int r = threadIdx.x; r < rows; r += blockDim.x) {
             const int t = r / n_used;
             const int32_t e = *(const int32_t *) ((const char *) ids + (int64_t) t * ids_nb1 + (int64_t) (r % n_used) * sizeof(int32_t));
-            const uint64_t entry = (e >= 0 && e < n_expert) ? d_exp_addr[e] : 0ULL;
-            if (tail_on) {
+            if (fast_rows) {
                 s_ex[r]   = e;
                 s_tail[r] = 0;
             }
-            if (entry == 0ULL && !(tail_on && e >= 0 && e < n_expert)) {
+            if (e < 0 || e >= n_expert) {
+                atomicOr(&s_bad, 1);
+                atomicOr(&s_any_miss, 1);
+            } else if (d_exp_addr[e] == 0ULL && !tail_on) {
                 atomicOr(&s_any_miss, 1);
             }
         }
         __syncthreads();
-        if (tail_on && s_any_miss == 0) {
+        if (s_bad == 0 && fast_rows && (tail_on || (partial_max > 0 && s_any_miss != 0))) {
             for (int r = threadIdx.x; r < rows; r += blockDim.x) {
                 const int32_t e = s_ex[r];
-                if (e < 0 || e >= n_expert || d_exp_addr[e] != 0ULL) {
+                if (d_exp_addr[e] != 0ULL) {
                     continue;
                 }
-                bool tail = true;
-                for (int q = 0; q < rows && tail; q++) {
-                    tail = s_ex[q] != e || q % n_used >= tail_rank;
+                bool tail = false;
+                if (tail_on) {
+                    tail = true;
+                    for (int q = 0; q < rows && tail; q++) {
+                        tail = s_ex[q] != e || q % n_used >= tail_rank;
+                    }
+                    if (tail) {
+                        s_tail[r] = 1;
+                    } else {
+                        atomicOr(&s_tail_miss, 1);
+                    }
                 }
-                if (tail) {
-                    s_tail[r] = 1;
-                } else {
-                    atomicOr(&s_tail_miss, 1);
+                if (!tail && partial_max > 0) {
+                    bool first = true;
+                    for (int r2 = 0; r2 < r && first; r2++) {
+                        first = s_ex[r2] != e;
+                    }
+                    if (first) {
+                        atomicAdd(&s_miss_exp, 1);
+                    }
                 }
             }
             __syncthreads();
         }
-        if (s_any_miss == 0 && s_tail_miss == 0) {
+        if (s_bad == 0 && s_any_miss == 0 && s_tail_miss == 0) {
             for (int r = threadIdx.x; r < rows; r += blockDim.x) {
                 const int t = r / n_used;
-                const int32_t e = *(const int32_t *) ((const char *) ids + (int64_t) t * ids_nb1 + (int64_t) (r % n_used) * sizeof(int32_t));
+                const int32_t e = fast_rows ? s_ex[r] : *(const int32_t *) ((const char *) ids + (int64_t) t * ids_nb1 + (int64_t) (r % n_used) * sizeof(int32_t));
                 if (tail_on && s_tail[r]) {
                     d_plan[r]            = 0ULL;
                     d_plan[rows + r]     = 0ULL;
                     d_plan[2 * rows + r] = 0ULL;
                     if (m_hit_ids) {
-                        m_hit_ids[1 + r] = -2 - e;   // missed, skipped: the finish counts the miss and queues its admission
+                        m_hit_ids[1 + r] = -2 - e;   // missed, tail-skipped: finish counts miss & queues admission
                     }
                     continue;
                 }
@@ -9337,14 +9401,14 @@ static __global__ void k_moe_hosted_enter(const float * act, float * h_act, bloc
                     d_plan[r]            = 0ULL;
                     d_plan[rows + r]     = 0ULL;
                     d_plan[2 * rows + r] = 0ULL;
-                    if (m_hit_ids && rows <= MOE_GPU_FAST_MAX_ROWS) {
+                    if (m_hit_ids && fast_rows) {
                         m_hit_ids[1 + r] = -1;
                     }
                 } else {
                     d_plan[r]            = entry + role_off0;
                     d_plan[rows + r]     = entry + role_off1;
                     d_plan[2 * rows + r] = entry + role_off2;
-                    if (m_hit_ids && rows <= MOE_GPU_FAST_MAX_ROWS) {
+                    if (m_hit_ids && fast_rows) {
                         m_hit_ids[1 + r] = e;
                     }
                 }
@@ -9353,7 +9417,7 @@ static __global__ void k_moe_hosted_enter(const float * act, float * h_act, bloc
                 d_seq[1] = 0;
                 d_seq[2] = pub_tag;
                 d_expect[3] = 1;
-                if (m_hit_ids && rows <= MOE_GPU_FAST_MAX_ROWS) {
+                if (m_hit_ids && fast_rows) {
                     m_hit_ids[0] = rows;
                 }
             }
@@ -9362,6 +9426,45 @@ static __global__ void k_moe_hosted_enter(const float * act, float * h_act, bloc
                 moe_group_list(d_plan, rows, (int32_t *) (d_plan + n_plan));
             }
             return;
+        }
+        // PARTIAL_HIT (unified w/ GPU TAIL_SKIP): 1..partial_max distinct non-tail misses -> GPU computes all hits now,
+        // host computes ONLY the listed non-tail missed rows (tail-skipped & other-rank rows are zeroed in merge)
+        partial = s_bad == 0 && partial_max > 0 && s_miss_exp > 0 && s_miss_exp <= partial_max &&
+                  m_hit_ids && fast_rows && rows <= 128;
+        if (partial) {
+            for (int r = threadIdx.x; r < rows; r += blockDim.x) {
+                const int32_t e = s_ex[r];
+                const uint64_t entry = d_exp_addr[e];
+                if (tail_on && s_tail[r]) {
+                    d_plan[r]            = 0ULL;
+                    d_plan[rows + r]     = 0ULL;
+                    d_plan[2 * rows + r] = 0ULL;
+                    m_hit_ids[1 + r]     = -1;   // tail-skipped: host moe_hosted_plan accounts via h_ids, partial_rows skips compute
+                } else if (entry == 1ULL) {
+                    d_plan[r]            = 0ULL;
+                    d_plan[rows + r]     = 0ULL;
+                    d_plan[2 * rows + r] = 0ULL;
+                    m_hit_ids[1 + r]     = -1;
+                } else if (entry == 0ULL) {
+                    d_plan[r]            = 0ULL;
+                    d_plan[rows + r]     = 0ULL;
+                    d_plan[2 * rows + r] = 0ULL;
+                    m_hit_ids[1 + r]     = -2 - e;
+                    atomicOr(&s_mask[r / 32], 1u << (r % 32));
+                } else {
+                    d_plan[r]            = entry + role_off0;
+                    d_plan[rows + r]     = entry + role_off1;
+                    d_plan[2 * rows + r] = entry + role_off2;
+                    m_hit_ids[1 + r]     = e;
+                }
+            }
+            __syncthreads();
+            if (threadIdx.x < 4) {
+                d_expect[4 + threadIdx.x] = s_mask[threadIdx.x];
+            }
+            if (threadIdx.x == 0) {
+                m_hit_ids[0] = 0;   // host moe_hosted_plan accounts this layer, not finish_fast_pass
+            }
         }
         // Slow miss path: copy ids, (optional) weights, d_act8->h_act8, (optional) act->h_act to host
         for (int i = threadIdx.x; i < n_ids; i += blockDim.x) {
@@ -9403,9 +9506,10 @@ static __global__ void k_moe_hosted_enter(const float * act, float * h_act, bloc
         const uint32_t value = d_seq[0] + 1;
         d_seq[0]  = value;
         *d_expect = value;
-        d_expect[3] = 0;
+        d_expect[3] = partial ? 2 : 0;
         mail->slot     = slot;
         mail->n_tokens = (uint32_t) n_tokens;
+        mail->pad[0]   = partial ? 1u : 0u;
         if (tl) {
             tl[(value % MOE_TL_RING) * MOE_TL_W + 2] = 0;
             tl[(value % MOE_TL_RING) * MOE_TL_W + 3] = 0;
@@ -9415,7 +9519,7 @@ static __global__ void k_moe_hosted_enter(const float * act, float * h_act, bloc
         __threadfence_system();
         mail->seq = value;
         __threadfence_system();
-        while ((int32_t) (*flag - value) < 0) {
+        while (!partial && (int32_t) (*flag - value) < 0) {
             moe_plan_pause();
         }
         __threadfence_system();
@@ -9424,6 +9528,12 @@ static __global__ void k_moe_hosted_enter(const float * act, float * h_act, bloc
         }
     }
     __syncthreads();
+    if (partial) {
+        if (n_tokens >= 2 && rows <= MOE_GROUP_MAX_ROWS) {
+            moe_group_list(d_plan, rows, (int32_t *) (d_plan + n_plan));
+        }
+        return;
+    }
     // the plan's chunk list after it, for the grouped kernels (verification: several tokens): the host's, or made here
     const bool listed = n_tokens >= 2 && rows <= MOE_GROUP_MAX_ROWS;
     moe_plan_copy(m_plan, d_plan, n_plan, listed && host_list);
@@ -9933,7 +10043,29 @@ static __global__ void k_moe_hosted_merge(const uint32_t * d_expect, const volat
     if (d_down_ids[row] != 0 || (d_moved_down_ids && d_moved_down_ids[row] != 0)) {
         return;   // resident, or moved to the GPU (SPLIT)
     }
-    if (d_expect[3] != 0) {
+    const uint32_t mode = d_expect[3];
+    if (mode == 2 && ((d_expect[4 + row / 32] >> (row % 32)) & 1u)) {
+        // PARTIAL_HIT: non-tail missed row computed by CPU concurrently with GPU hits
+        __shared__ uint32_t pexpect;
+        if (threadIdx.x == 0) {
+            pexpect = *d_expect;
+            const unsigned long long t0 = tl ? moe_tl_clock() : 0;
+            while ((int32_t) (*flag - pexpect) < 0) {
+                moe_hosted_pause();
+            }
+            __threadfence_system();
+            if (tl) {
+                tl[(pexpect % MOE_TL_RING) * MOE_TL_W + 4] = t0;
+                tl[(pexpect % MOE_TL_RING) * MOE_TL_W + 2] = moe_tl_clock();
+            }
+        }
+        __syncthreads();
+        for (int i = threadIdx.x; i < n_embd; i += blockDim.x) {
+            dst[(size_t) row * n_embd + i] = m_res[(size_t) row * n_embd + i];
+        }
+        return;
+    }
+    if (mode != 0) {
         for (int i = threadIdx.x; i < n_embd; i += blockDim.x) {
             dst[(size_t) row * n_embd + i] = 0.0f;
         }
@@ -10484,8 +10616,9 @@ static int moe_hosted_plan(moe_hosted_state & st, moe_hosted_layer & layer, cons
             const auto it = device.layer_of.find(layer.gate_w->data);
             layer.layer_number = it != device.layer_of.end() ? it->second : -1;
         }
-        const bool defer = session.config.defer && device.main_first >= 0 &&
-            layer.layer_number >= device.main_first && layer.layer_number <= device.main_last;
+        const bool fast_pass = st.gpu_fast_active.load(std::memory_order_acquire);
+        const bool defer = session.config.defer && (fast_pass || (device.main_first >= 0 &&
+            layer.layer_number >= device.main_first && layer.layer_number <= device.main_last));
         if (layer.layer_number == device.main_first && device.rewarm_armed) {
             device.rewarm_armed = false;
             moe_cache_rewarm_start_locked(session, device);
@@ -10494,8 +10627,14 @@ static int moe_hosted_plan(moe_hosted_state & st, moe_hosted_layer & layer, cons
                 session.cv.notify_all();
             }
             moe_arena_restore_start_locked(session, device);
+            if (moe_split_adapt_grace() > 0) {
+                st.adapt_grace.store(moe_split_adapt_grace(), std::memory_order_relaxed);
+            }
         }
-        const bool fast_pass = st.gpu_fast_active.load(std::memory_order_acquire);
+        if (!fast_pass && moe_split_adapt_grace() > 0 && layer.layer_number == device.main_first && layer.n_used > 0 &&
+                rows / layer.n_used >= moe_split_adapt_grace_tok()) {
+            st.adapt_grace.store(moe_split_adapt_grace(), std::memory_order_relaxed);
+        }
         bool guest_plan = false;
         if (fast_pass) {
             if (moe_split_adapt_guest_fix()) {
@@ -11659,6 +11798,18 @@ static void moe_hosted_run_cpu_rows(moe_hosted_state * st, moe_hosted_layer * la
     __atomic_store_n(&layer->h_flags[16], seq, __ATOMIC_RELEASE);
 }
 
+static int moe_hosted_partial_rows(moe_hosted_state * st, const moe_hosted_layer * layer, int rows, int32_t * cpu_rows) {
+    int n = 0;
+    for (int r = 0; r < rows && r < MOE_GPU_FAST_MAX_ROWS; r++) {
+        if (__atomic_load_n(&layer->h_hit_ids[1 + r], __ATOMIC_RELAXED) <= -2) {
+            cpu_rows[n++] = r;
+        }
+    }
+    st->partial_layers++;
+    st->partial_rows += (uint64_t) n;
+    return n;
+}
+
 static void moe_hosted_serve_one(moe_hosted_state * st, uint32_t seq) {
     if (st->h_split_diag && !st->split_diag_logged && __atomic_load_n(&st->h_split_diag[0], __ATOMIC_ACQUIRE)) {
         st->split_diag_logged = true;
@@ -11688,6 +11839,7 @@ static void moe_hosted_serve_one(moe_hosted_state * st, uint32_t seq) {
     }
     const uint32_t slot = __atomic_load_n(&st->h_mail->slot, __ATOMIC_RELAXED);
     const int n_tokens = (int) __atomic_load_n(&st->h_mail->n_tokens, __ATOMIC_RELAXED);
+    const bool partial = __atomic_load_n(&st->h_mail->pad[0], __ATOMIC_RELAXED) != 0;
     moe_hosted_layer * layer;
     {
         std::lock_guard<std::mutex> lock(st->mu);
@@ -11764,11 +11916,17 @@ static void moe_hosted_serve_one(moe_hosted_state * st, uint32_t seq) {
         moe_hosted_plan_tail(*st);
     }
     const int64_t ppa = moe_pp_on() ? ggml_time_us() : 0;
-    n_cpu = moe_hosted_tail_skip(*st, *layer, rows, cpu_rows.data(), n_cpu);
+    if (partial && layer->h_hit_ids) {
+        n_cpu = moe_hosted_partial_rows(st, layer, rows, cpu_rows.data());
+    } else {
+        n_cpu = moe_hosted_tail_skip(*st, *layer, rows, cpu_rows.data(), n_cpu);
+    }
     const int64_t ppb = moe_pp_on() ? ggml_time_us() : 0;
-    const int64_t t_cal = st->cal_left > 0 && n_tokens >= 2 && moe_split_enabled() ? ggml_time_us() : 0;
+    const int64_t t_cal = !partial && st->cal_left > 0 && n_tokens >= 2 && moe_split_enabled() ? ggml_time_us() : 0;
     int64_t t_reads = 0;   // ARENA: the CPU rows' reads of the file, out of the calibration (the model times the compute)
-    n_cpu = moe_hosted_split(st, layer, rows, n_tokens, seq, cpu_rows.data(), n_cpu);
+    if (!partial) {
+        n_cpu = moe_hosted_split(st, layer, rows, n_tokens, seq, cpu_rows.data(), n_cpu);
+    }
     if (n_cpu > 0) {
         // the distinct CPU experts, and those first brought by a token past the first (cpu_rows ascend: token-major)
         int distinct = 0, later = 0;
@@ -11952,6 +12110,7 @@ static bool moe_hosted_stage1_plan(moe_hosted_state * st, uint32_t seq, moe_host
     }
     it.slot = __atomic_load_n(&st->h_mail->slot, __ATOMIC_RELAXED);
     it.n_tokens = (int) __atomic_load_n(&st->h_mail->n_tokens, __ATOMIC_RELAXED);
+    const bool partial = __atomic_load_n(&st->h_mail->pad[0], __ATOMIC_RELAXED) != 0;
     {
         std::lock_guard<std::mutex> lock(st->mu);
         it.layer = it.slot < st->layers.size() ? st->layers[it.slot].get() : nullptr;
@@ -11965,9 +12124,15 @@ static bool moe_hosted_stage1_plan(moe_hosted_state * st, uint32_t seq, moe_host
     it.rows = layer->n_used * it.n_tokens;
     layer->last_tokens = it.n_tokens;
     int n_cpu = moe_hosted_plan(*st, *layer, layer->h_ids, it.rows, layer->h_plan, cpu_rows.data(), &layer->h_flags[0], seq);
-    n_cpu = moe_hosted_tail_skip(*st, *layer, it.rows, cpu_rows.data(), n_cpu);
-    it.t_cal = st->cal_left > 0 && it.n_tokens >= 2 && moe_split_enabled() ? ggml_time_us() : 0;
-    n_cpu = moe_hosted_split(st, layer, it.rows, it.n_tokens, seq, cpu_rows.data(), n_cpu);
+    if (partial && layer->h_hit_ids) {
+        n_cpu = moe_hosted_partial_rows(st, layer, it.rows, cpu_rows.data());
+    } else {
+        n_cpu = moe_hosted_tail_skip(*st, *layer, it.rows, cpu_rows.data(), n_cpu);
+    }
+    it.t_cal = !partial && st->cal_left > 0 && it.n_tokens >= 2 && moe_split_enabled() ? ggml_time_us() : 0;
+    if (!partial) {
+        n_cpu = moe_hosted_split(st, layer, it.rows, it.n_tokens, seq, cpu_rows.data(), n_cpu);
+    }
     it.n_cpu = n_cpu;
     it.t_plan = stats_every > 0 ? ggml_time_us() : 0;
     if (n_cpu == 0) {
@@ -12255,7 +12420,12 @@ static void moe_hosted_finish_fast_pass(moe_hosted_state & st) {
             if (rows <= 0 || rows > MOE_GPU_FAST_MAX_ROWS) {
                 continue;
             }
-            st.fast_layers++;
+            const bool is_guest = st.device && st.device->main_last >= 0 && layer->layer_number > st.device->main_last;
+            if (is_guest) {
+                st.guest_fast_layers++;
+            } else {
+                st.fast_layers++;
+            }
             job.layers.push_back(layer);
             job.rows.push_back(rows);
             job.ids.insert(job.ids.end(), layer->h_hit_ids + 1, layer->h_hit_ids + 1 + rows);
@@ -12389,7 +12559,14 @@ static void moe_hosted_finish_stats(moe_hosted_state & st) {
     {
         static const bool adapt = !getenv("GGML_CUDA_MOE_SPLIT_ADAPT") || atoi(getenv("GGML_CUDA_MOE_SPLIT_ADAPT")) != 0;
         const uint64_t df = st.fast_layers - st.ema_fast0, ds = st.slow_layers - st.ema_slow0;
-        if (adapt && df + ds >= 24) {
+        const int grace = st.adapt_grace.load(std::memory_order_relaxed);
+        if (adapt && df + ds >= 24 && grace > 0) {
+            int g = grace;
+            st.adapt_grace.compare_exchange_strong(g, grace - 1, std::memory_order_relaxed);
+            st.ema_fast0 = st.fast_layers;
+            st.ema_slow0 = st.slow_layers;
+            st.grace_passes++;
+        } else if (adapt && df + ds >= 24) {
             st.ema_fast0 = st.fast_layers;
             st.ema_slow0 = st.slow_layers;
             const double r = (double) df / (double) (df + ds);
@@ -12418,17 +12595,21 @@ static void moe_hosted_finish_stats(moe_hosted_state & st) {
     }
     static const bool fast_stats = getenv("GGML_CUDA_MOE_GPU_FAST_STATS") && atoi(getenv("GGML_CUDA_MOE_GPU_FAST_STATS")) != 0;
     if (fast_stats && st.fast_layers + st.slow_layers > 0 && ((st.fast_layers + st.slow_layers) % 5000) < 48) {
-        fprintf(stderr, "[moe-cache] CUDA%d gpu-fast stats: fast=%llu slow=%llu (%.1f%%) syncs=%llu (%llu dirty)"
+        fprintf(stderr, "[moe-cache] CUDA%d gpu-fast stats: fast=%llu slow=%llu (%.1f%%) syncs=%llu (%llu dirty) patches=%llu (%llu ents)"
                 " slow-by-cpu-rows 0(stale)=%llu 1=%llu 2-3=%llu 4+=%llu slow-by-tokens 1=%llu 2-5=%llu 6+=%llu"
-                " guest=%llu graphs fast=%llu nosplit=%llu all-cards-nosplit=%llu ema=%.3f"
+                " guest=%llu guest-fast=%llu graphs fast=%llu nosplit=%llu all-cards-nosplit=%llu ema=%.3f grace=%llu"
+                " partial-hit layers=%llu rows=%llu"
                 " prep-wait %.1f us/graph (%llu of %llu over 20 us) finish %.1f us/pass tail-fast=%llu tail-rows=%llu (rank >= %d)\n",
                 device.physical, (unsigned long long) st.fast_layers, (unsigned long long) st.slow_layers,
                 100.0 * st.fast_layers / (double) (st.fast_layers + st.slow_layers),
                 (unsigned long long) st.sync_calls, (unsigned long long) st.sync_layers,
+                (unsigned long long) st.patch_calls, (unsigned long long) st.patch_entries,
                 (unsigned long long) st.slow_cpu[0], (unsigned long long) st.slow_cpu[1], (unsigned long long) st.slow_cpu[2],
                 (unsigned long long) st.slow_cpu[3], (unsigned long long) st.slow_tok[0], (unsigned long long) st.slow_tok[1],
-                (unsigned long long) st.slow_tok[2], (unsigned long long) st.guest_layers, (unsigned long long) st.g_fast,
-                (unsigned long long) st.g_nosplit, (unsigned long long) st.g_all_nosplit, st.fast_ema,
+                (unsigned long long) st.slow_tok[2], (unsigned long long) st.guest_layers, (unsigned long long) st.guest_fast_layers,
+                (unsigned long long) st.g_fast, (unsigned long long) st.g_nosplit, (unsigned long long) st.g_all_nosplit,
+                st.fast_ema, (unsigned long long) st.grace_passes,
+                (unsigned long long) st.partial_layers, (unsigned long long) st.partial_rows,
                 st.prep_n ? st.prep_wait_ns / 1000.0 / st.prep_n : 0.0, (unsigned long long) st.prep_waited,
                 (unsigned long long) st.prep_n, st.fin_n ? st.fin_ns / 1000.0 / st.fin_n : 0.0,
                 (unsigned long long) st.tail_fast_layers, (unsigned long long) st.tail_rows,
@@ -12474,8 +12655,18 @@ void ggml_cuda_moe_hosted_prepare_graph(int device, void * stream_ptr, bool nosp
             layers.push_back(lp.get());
         }
     }
+    if (moe_split_adapt_grace() > 0) {
+        const int64_t now = ggml_time_us();
+        if (st->last_fast_us != 0 && now - st->last_fast_us > moe_split_adapt_grace_gap_us()) {
+            st->adapt_grace.store(moe_split_adapt_grace(), std::memory_order_relaxed);
+        }
+        st->last_fast_us = now;
+    }
     struct sync_item { uint64_t src; uint64_t dst; int32_t len; };
+    struct patch_item { uint64_t dst; uint64_t val; };
     std::vector<sync_item> dirty;
+    std::vector<patch_item> patches;
+    bool use_patch = moe_shadow_patch_on();
     moe_cache_session & session = *st->session;
     moe_cache_device & dev = *st->device;
     {
@@ -12488,6 +12679,9 @@ void ggml_cuda_moe_hosted_prepare_graph(int device, void * stream_ptr, bool nosp
                 session.cv.notify_all();
             }
             moe_arena_restore_start_locked(session, dev);
+            if (moe_split_adapt_grace() > 0) {
+                st->adapt_grace.store(moe_split_adapt_grace(), std::memory_order_relaxed);
+            }
         }
         if (session.config.defer) {
             const auto tw0 = std::chrono::steady_clock::now();
@@ -12521,16 +12715,24 @@ void ggml_cuda_moe_hosted_prepare_graph(int device, void * stream_ptr, bool nosp
                     layer->layer_number = it != dev.layer_of.end() ? it->second : -1;
                 }
                 const moe_cache_layer * cl = moe_cache_layer_of(dev, layer->gate_w->data);
-                if ((cl && cl->guest) || (dev.main_last >= 0 && layer->layer_number > dev.main_last)) {
+                const bool is_guest = (cl && cl->guest) || (dev.main_last >= 0 && layer->layer_number > dev.main_last);
+                if (is_guest && !moe_guest_fast_on()) {
                     continue;
                 }
                 moe_cache_pool * pool = dev.pools[layer->pool_index].get();
-                const bool need = st->shadow_version == 0 || !pool || pool->full_dirty || pool->dirty_tensors.count(layer->gate_w->data) != 0;
+                const bool full_sync = st->shadow_version == 0 || !pool || pool->full_dirty;
+                const bool need = full_sync || pool->dirty_tensors.count(layer->gate_w->data) != 0;
                 if (!need) {
                     continue;
                 }
+                if (full_sync) {
+                    use_patch = false;
+                }
+                bool layer_changed = false;
                 if (!pool || !pool->slab || pool->gpu_base != layer->base || session.stopping || session.dormant || dev.dead.load()) {
                     memset(layer->h_exp_addr, 0, (size_t) layer->n_expert * sizeof(uint64_t));
+                    use_patch = false;
+                    layer_changed = true;
                 } else {
                     const int32_t * direct = nullptr;
                     int n_direct = 0;
@@ -12540,16 +12742,28 @@ void ggml_cuda_moe_hosted_prepare_graph(int device, void * stream_ptr, bool nosp
                         n_direct = (int) d->second.size();
                     }
                     for (int64_t e = 0; e < layer->n_expert; e++) {
+                        uint64_t v = 0ULL;
                         if (tp_split && !moe_tp_owns_expert(layer->layer_number, (int) e, dev.logical, dev.main_last)) {
-                            layer->h_exp_addr[e] = 1ULL;
+                            v = 1ULL;
                         } else if (direct && e < n_direct && direct[e] >= 0 && pool->slots[direct[e]].state == moe_cache_slot_state::valid) {
-                            layer->h_exp_addr[e] = moe_cache_entry_addr(*pool, direct[e]);
-                        } else {
-                            layer->h_exp_addr[e] = 0ULL;
+                            v = moe_cache_entry_addr(*pool, direct[e]);
+                        }
+                        if (layer->h_exp_addr[e] != v) {
+                            layer->h_exp_addr[e] = v;
+                            layer_changed = true;
+                            if (use_patch) {
+                                if (patches.size() < 64) {
+                                    patches.push_back({ (uint64_t) (uintptr_t) (layer->d_exp_addr + e), v });
+                                } else {
+                                    use_patch = false;
+                                }
+                            }
                         }
                     }
                 }
-                dirty.push_back({ (uint64_t) (uintptr_t) layer->m_exp_addr, (uint64_t) (uintptr_t) layer->d_exp_addr, (int32_t) layer->n_expert });
+                if (layer_changed || full_sync) {
+                    dirty.push_back({ (uint64_t) (uintptr_t) layer->m_exp_addr, (uint64_t) (uintptr_t) layer->d_exp_addr, (int32_t) layer->n_expert });
+                }
             }
             for (auto & p : dev.pools) {
                 if (p) {
@@ -12562,7 +12776,20 @@ void ggml_cuda_moe_hosted_prepare_graph(int device, void * stream_ptr, bool nosp
         st->nosplit_pass.store(nosplit, std::memory_order_release);
         st->gpu_fast_active.store(true, std::memory_order_release);
     }
-    if (!dirty.empty()) {
+    if (use_patch && !patches.empty()) {
+        ggml_cuda_set_device(device);
+        cudaStream_t s = (cudaStream_t) stream_ptr;
+        moe_shadow_patch_batch pb = {};
+        pb.n = (int32_t) patches.size();
+        for (int k = 0; k < pb.n; k++) {
+            pb.dst[k] = patches[k].dst;
+            pb.val[k] = patches[k].val;
+        }
+        k_moe_shadow_patch<<<1, 64, 0, s>>>(pb);
+        CUDA_CHECK(cudaGetLastError());
+        st->patch_calls++;
+        st->patch_entries += (uint64_t) pb.n;
+    } else if (!dirty.empty()) {
         ggml_cuda_set_device(device);
         cudaStream_t s = (cudaStream_t) stream_ptr;
         for (size_t off = 0; off < dirty.size(); off += 8) {
@@ -13150,14 +13377,14 @@ static moe_hosted_layer * moe_hosted_register(moe_hosted_state & st, moe_cache_d
     ok = ok && cudaMalloc((void **) &layer->d_fetch, (1 + 3 * MOE_SPLIT_FETCH_MAX) * sizeof(uint64_t)) == cudaSuccess &&
          cudaMemset(layer->d_fetch, 0, sizeof(uint64_t)) == cudaSuccess &&
          cudaMalloc((void **) &layer->d_act_ids, rows * sizeof(int32_t)) == cudaSuccess &&
-         cudaMalloc((void **) &layer->d_expect, 4 * sizeof(uint32_t)) == cudaSuccess;
+         cudaMalloc((void **) &layer->d_expect, 8 * sizeof(uint32_t)) == cudaSuccess;
     if (ok) {
         std::vector<int32_t> act_ids(rows);
         for (int row = 0; row < rows; row++) {
             act_ids[row] = row / n_used;
         }
         ok = cudaMemcpy(layer->d_act_ids, act_ids.data(), rows * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess &&
-             cudaMemset(layer->d_expect, 0, 4 * sizeof(uint32_t)) == cudaSuccess;
+             cudaMemset(layer->d_expect, 0, 8 * sizeof(uint32_t)) == cudaSuccess;
     }
     if (!ok) {
         (void) cudaGetLastError();
@@ -15375,7 +15602,7 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
     cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
     const bool is_capturing = cudaStreamIsCapturing(stream, &capture) == cudaSuccess && capture != cudaStreamCaptureStatusNone;
     (void) cudaGetLastError();
-    const bool gpu_fast = moe_gpu_fast_on() && is_capturing && !is_guest && !side4 &&
+    const bool gpu_fast = moe_gpu_fast_on() && is_capturing && (!is_guest || moe_guest_fast_on()) && !side4 &&
                           d_act8 != nullptr && layer->d_exp_addr != nullptr &&
                           st->split_cards.empty() && moe_pregate_k() == 0 &&
                           !moe_cache_profile_save_path() &&
@@ -15384,7 +15611,7 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
     if (gpu_fast) {
         ctx.moe_gpu_fast_captured = true;
     }
-    const bool nosplit_here = gpu_fast && ctx.moe_nosplit;
+    const bool nosplit_here = gpu_fast && !is_guest && ctx.moe_nosplit;
     if (nosplit_here) {
         ctx.moe_nosplit_captured = true;
     }
@@ -15416,7 +15643,8 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
                                               d_act8, n_embd, padded_embd, moe_host_list(),
                                               gpu_fast ? layer->d_exp_addr : nullptr, (int) layer->n_expert,
                                               layer->role_off[0], layer->role_off[1], layer->role_off[2],
-                                              gpu_fast ? layer->m_hit_ids : nullptr, tail_rank);
+                                              gpu_fast ? layer->m_hit_ids : nullptr, tail_rank,
+                                              gpu_fast ? moe_partial_hit_max() : 0);
     // DIAGNOSTIC (GGML_CUDA_MOE_ROUTE_TRACE): the routing of this layer, after the entry kernel (its logits and top-k)
     if (moe_route_trace_path() && tk && n_tokens <= MOE_RT_TOK && layer->n_expert == TOPK_MOE_HOSTED_N_EXPERT) {
         uint8_t * ring = moe_route_trace_ring(st, st->device->physical);
