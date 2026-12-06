@@ -8292,6 +8292,8 @@ struct moe_hosted_state {
     // and those launched while every card's next variant was NOSPLIT
     uint64_t guest_layers = 0;
     uint64_t g_fast = 0, g_nosplit = 0, g_all_nosplit = 0;
+    // GPU TAIL SKIP: the fast layers with tail rows (fast only through it), and those rows
+    uint64_t tail_fast_layers = 0, tail_rows = 0;
     uint64_t sync_calls = 0;
     uint64_t sync_layers = 0;
     bool fast_logged = false;
@@ -8306,6 +8308,25 @@ struct moe_hosted_state {
 #define MOE_GPU_FAST_MAX_ROWS 128
 static bool moe_gpu_fast_on() {
     static const bool on = !getenv("GGML_CUDA_MOE_GPU_FAST") || atoi(getenv("GGML_CUDA_MOE_GPU_FAST")) != 0;
+    return on;
+}
+// GGML_CUDA_MOE_TAIL_SKIP=R (--moe-tail-skip R; Strata's STRATA_ROUTE_TAIL_SKIP, the same rule; default 7 as Strata, 0
+// turns it off, 1..9): the top-k position (0-based, by weight) from which a missed expert routed only there is skipped.
+// One threshold for the host's rule (moe_hosted_tail_skip) and the entry kernel's (GGML_CUDA_MOE_GPU_TAIL_SKIP)
+static int moe_tail_skip_rank() {
+    static const int rank = [] {
+        const char * v = getenv("GGML_CUDA_MOE_TAIL_SKIP");
+        const int r = v ? atoi(v) : 7;
+        return r > 0 && r < 10 ? r : 0;
+    }();
+    return rank;
+}
+// GGML_CUDA_MOE_GPU_TAIL_SKIP=0: the entry kernel of a GPU-fast layer leaves the tail skip to the host (the layer whose
+// only misses are tail experts takes the slow path, the host plans it and zeroes those rows: the behaviour before it).
+// On (default): the entry kernel applies the same rule and the layer stays fast, its tail rows zero (plan entries 0, as
+// the other TP rank's rows); the finish accounts their misses and admissions as the plan would have (Tier 3.4)
+static bool moe_gpu_tail_skip_on() {
+    static const bool on = !getenv("GGML_CUDA_MOE_GPU_TAIL_SKIP") || atoi(getenv("GGML_CUDA_MOE_GPU_TAIL_SKIP")) != 0;
     return on;
 }
 static bool moe_gpu_fast_stats_on() {
@@ -9069,7 +9090,8 @@ static __global__ void k_moe_hosted_enter(const float * act, float * h_act, bloc
                                           const float * w_src, float * h_w, uint32_t * side,
                                           block_q8_1 * d_act8, int64_t n_embd, int64_t padded_embd, bool host_list,
                                           const uint64_t * d_exp_addr, int n_expert,
-                                          uint64_t role_off0, uint64_t role_off1, uint64_t role_off2, int32_t * m_hit_ids) {
+                                          uint64_t role_off0, uint64_t role_off1, uint64_t role_off2, int32_t * m_hit_ids,
+                                          int tail_rank) {
     if (side && !d_act8 && blockIdx.x == 0 && threadIdx.x == 0) {
 #if defined(GGML_USE_HIP)
         __hip_atomic_fetch_add(side, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
@@ -9253,23 +9275,62 @@ static __global__ void k_moe_hosted_enter(const float * act, float * h_act, bloc
     if (d_exp_addr) {
         ggml_cuda_fence_acquire_device();
         __shared__ int s_any_miss;
+        // GPU TAIL SKIP (tail_rank > 0): the rows' experts, and whether each row is a missed tail row (moe_hosted_tail_skip's
+        // rule: a missed expert whose every row sits at top-k position tail_rank or later); a layer whose only misses are
+        // tail rows stays fast, those rows' plan entries 0 (zero output, as the other TP rank's rows)
+        __shared__ int32_t s_ex[MOE_GPU_FAST_MAX_ROWS];
+        __shared__ int     s_tail[MOE_GPU_FAST_MAX_ROWS];
+        __shared__ int     s_tail_miss;   // a missed row that is not a tail row (s_any_miss stays unwritten meanwhile)
+        const bool tail_on = tail_rank > 0 && rows <= MOE_GPU_FAST_MAX_ROWS;
         if (threadIdx.x == 0) {
-            s_any_miss = 0;
+            s_any_miss  = 0;
+            s_tail_miss = 0;
         }
         __syncthreads();
         for (int r = threadIdx.x; r < rows; r += blockDim.x) {
             const int t = r / n_used;
             const int32_t e = *(const int32_t *) ((const char *) ids + (int64_t) t * ids_nb1 + (int64_t) (r % n_used) * sizeof(int32_t));
             const uint64_t entry = (e >= 0 && e < n_expert) ? d_exp_addr[e] : 0ULL;
-            if (entry == 0ULL) {
+            if (tail_on) {
+                s_ex[r]   = e;
+                s_tail[r] = 0;
+            }
+            if (entry == 0ULL && !(tail_on && e >= 0 && e < n_expert)) {
                 atomicOr(&s_any_miss, 1);
             }
         }
         __syncthreads();
-        if (s_any_miss == 0) {
+        if (tail_on && s_any_miss == 0) {
+            for (int r = threadIdx.x; r < rows; r += blockDim.x) {
+                const int32_t e = s_ex[r];
+                if (e < 0 || e >= n_expert || d_exp_addr[e] != 0ULL) {
+                    continue;
+                }
+                bool tail = true;
+                for (int q = 0; q < rows && tail; q++) {
+                    tail = s_ex[q] != e || q % n_used >= tail_rank;
+                }
+                if (tail) {
+                    s_tail[r] = 1;
+                } else {
+                    atomicOr(&s_tail_miss, 1);
+                }
+            }
+            __syncthreads();
+        }
+        if (s_any_miss == 0 && s_tail_miss == 0) {
             for (int r = threadIdx.x; r < rows; r += blockDim.x) {
                 const int t = r / n_used;
                 const int32_t e = *(const int32_t *) ((const char *) ids + (int64_t) t * ids_nb1 + (int64_t) (r % n_used) * sizeof(int32_t));
+                if (tail_on && s_tail[r]) {
+                    d_plan[r]            = 0ULL;
+                    d_plan[rows + r]     = 0ULL;
+                    d_plan[2 * rows + r] = 0ULL;
+                    if (m_hit_ids) {
+                        m_hit_ids[1 + r] = -2 - e;   // missed, skipped: the finish counts the miss and queues its admission
+                    }
+                    continue;
+                }
                 const uint64_t entry = d_exp_addr[e];
                 if (entry == 1ULL) {
                     d_plan[r]            = 0ULL;
@@ -11392,10 +11453,10 @@ static int moe_small_pass_max() {
     return v;
 }
 
-// GGML_CUDA_MOE_TAIL_SKIP=R (Strata's STRATA_ROUTE_TAIL_SKIP, the same rule; default 7 as Strata, 0 turns it off; changes
-// the output): a missed expert that every token of the pass routes only at rank R or lower (its position in the top-k, by
-// weight; R from 1 to 9) is neither moved to the GPU nor computed: its rows are zero, the other experts keep the weights the
-// router gave them (no renormalisation). The main model's layers only, as Strata (not the MTP draft's).
+// GGML_CUDA_MOE_TAIL_SKIP=R (moe_tail_skip_rank; changes the output): a missed expert that every token of the pass routes
+// only at rank R or lower (its position in the top-k, by weight; R from 1 to 9) is neither moved to the GPU nor computed:
+// its rows are zero, the other experts keep the weights the router gave them (no renormalisation). The main model's layers
+// only, as Strata (not the MTP draft's). A GPU-fast layer applies it in its entry kernel (k_moe_hosted_enter, tail_rank).
 // Returns the CPU rows kept; counted as Strata reports them (missed experts skipped, rows skipped).
 static std::atomic<uint64_t> g_moe_cpu_rows{0}, g_moe_cpu_experts{0}, g_moe_cpu_later{0};
 
@@ -11406,11 +11467,7 @@ static void moe_cache_cpu_counts(uint64_t * rows, uint64_t * experts, uint64_t *
 }
 
 static int moe_hosted_tail_skip(moe_hosted_state & st, moe_hosted_layer & layer, int rows, int32_t * cpu_rows, int n_cpu) {
-    static const int rank = [] {
-        const char * v = getenv("GGML_CUDA_MOE_TAIL_SKIP");
-        const int r = v ? atoi(v) : 7;
-        return r > 0 && r < 10 ? r : 0;
-    }();
+    const int rank = moe_tail_skip_rank();
     if (rank == 0 || n_cpu == 0 || rows > moe_small_pass_max() * layer.n_used) {
         return n_cpu;
     }
@@ -12201,6 +12258,9 @@ static void moe_hosted_finish_fast_pass(moe_hosted_state & st) {
             job.layers.push_back(layer);
             job.rows.push_back(rows);
             job.ids.insert(job.ids.end(), layer->h_hit_ids + 1, layer->h_hit_ids + 1 + rows);
+            const int64_t n_tail = std::count_if(layer->h_hit_ids + 1, layer->h_hit_ids + 1 + rows, [](int32_t v) { return v <= -2; });
+            st.tail_rows += (uint64_t) n_tail;
+            st.tail_fast_layers += n_tail > 0;
         }
     }
     if (moe_finish_async_on()) {
@@ -12245,8 +12305,26 @@ static void moe_hosted_apply_hits(const moe_fin_job & job) {
                     n_direct = (int) d->second.size();
                 }
             }
+            int inserts = std::max(1, session.config.inserts_per_plan / 2);
             for (int r = 0; r < rows; r++) {
                 const int32_t expert = hit_ids[r];
+                if (pool && expert <= -2 && -2 - expert < layer->n_expert) {
+                    // GPU TAIL SKIP: a missed row the entry kernel skipped; its miss and admission as the plan would have
+                    // counted them (moe_hosted_plan_tail, a deferring pass: the deferred list below admits it)
+                    const int32_t e = -2 - expert;
+                    if (tp_split && !moe_tp_owns_expert(layer->layer_number, e, device.logical, device.main_last)) {
+                        continue;
+                    }
+                    device.deferring = true;
+                    if (moe_cache_lookup_or_queue_locked(session, device, *pool, layer->pool_index, key, e,
+                                                         pool->expert_size, inserts, wake_worker) >= 0) {
+                        device.hits++;
+                    } else {
+                        device.misses++;
+                    }
+                    device.deferring = false;
+                    continue;
+                }
                 if (!pool || expert < 0 || expert >= layer->n_expert) {
                     continue;
                 }
@@ -12342,7 +12420,7 @@ static void moe_hosted_finish_stats(moe_hosted_state & st) {
         fprintf(stderr, "[moe-cache] CUDA%d gpu-fast stats: fast=%llu slow=%llu (%.1f%%) syncs=%llu (%llu dirty)"
                 " slow-by-cpu-rows 0(stale)=%llu 1=%llu 2-3=%llu 4+=%llu slow-by-tokens 1=%llu 2-5=%llu 6+=%llu"
                 " guest=%llu graphs fast=%llu nosplit=%llu all-cards-nosplit=%llu ema=%.3f"
-                " prep-wait %.1f us/graph (%llu of %llu over 20 us) finish %.1f us/pass\n",
+                " prep-wait %.1f us/graph (%llu of %llu over 20 us) finish %.1f us/pass tail-fast=%llu tail-rows=%llu (rank >= %d)\n",
                 device.physical, (unsigned long long) st.fast_layers, (unsigned long long) st.slow_layers,
                 100.0 * st.fast_layers / (double) (st.fast_layers + st.slow_layers),
                 (unsigned long long) st.sync_calls, (unsigned long long) st.sync_layers,
@@ -12351,7 +12429,9 @@ static void moe_hosted_finish_stats(moe_hosted_state & st) {
                 (unsigned long long) st.slow_tok[2], (unsigned long long) st.guest_layers, (unsigned long long) st.g_fast,
                 (unsigned long long) st.g_nosplit, (unsigned long long) st.g_all_nosplit, st.fast_ema,
                 st.prep_n ? st.prep_wait_ns / 1000.0 / st.prep_n : 0.0, (unsigned long long) st.prep_waited,
-                (unsigned long long) st.prep_n, st.fin_n ? st.fin_ns / 1000.0 / st.fin_n : 0.0);
+                (unsigned long long) st.prep_n, st.fin_n ? st.fin_ns / 1000.0 / st.fin_n : 0.0,
+                (unsigned long long) st.tail_fast_layers, (unsigned long long) st.tail_rows,
+                moe_gpu_tail_skip_on() ? moe_tail_skip_rank() : 0);
     }
 }
 
@@ -15292,6 +15372,24 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
     if (nosplit_here) {
         ctx.moe_nosplit_captured = true;
     }
+    // GPU TAIL SKIP: the host's rule where the host would apply it (a main-model layer, a small pass), at capture
+    int tail_rank = 0;
+    if (gpu_fast && moe_gpu_tail_skip_on() && moe_tail_skip_rank() > 0 && rows <= moe_small_pass_max() * n_used) {
+        std::lock_guard<std::mutex> lock(st->session->mu);
+        if (layer->layer_number == -2) {
+            const auto it = device->layer_of.find(layer->gate_w->data);
+            layer->layer_number = it != device->layer_of.end() ? it->second : -1;
+        }
+        if (device->main_first >= 0 && layer->layer_number >= device->main_first && layer->layer_number <= device->main_last) {
+            tail_rank = moe_tail_skip_rank();
+            static std::atomic<bool> logged{false};
+            if (!logged.exchange(true)) {
+                fprintf(stderr, "[moe-cache] GPU tail skip on: a fast layer's missed experts routed only at top-k position >= %d "
+                        "are skipped in the entry kernel (GGML_CUDA_MOE_TAIL_SKIP / --moe-tail-skip; GGML_CUDA_MOE_GPU_TAIL_SKIP=0: "
+                        "host only)\n", tail_rank);
+            }
+        }
+    }
     k_moe_hosted_enter<<<MOE_HOSTED_ENTER_BLOCKS + (rta.x ? rta.nrows : 0), 256, 0, stream>>>((const float *) act->data,
                                               moe_hosted_act_f32() || !st->split_cards.empty() ? layer->m_act : nullptr, layer->m_act8, (int64_t) n_tokens * n_embd,
                                               tk ? tp.logits : nullptr, tk ? tp.weights : nullptr, tp.clamp, tp.scale,
@@ -15302,7 +15400,7 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
                                               d_act8, n_embd, padded_embd, moe_host_list(),
                                               gpu_fast ? layer->d_exp_addr : nullptr, (int) layer->n_expert,
                                               layer->role_off[0], layer->role_off[1], layer->role_off[2],
-                                              gpu_fast ? layer->m_hit_ids : nullptr);
+                                              gpu_fast ? layer->m_hit_ids : nullptr, tail_rank);
     // DIAGNOSTIC (GGML_CUDA_MOE_ROUTE_TRACE): the routing of this layer, after the entry kernel (its logits and top-k)
     if (moe_route_trace_path() && tk && n_tokens <= MOE_RT_TOK && layer->n_expert == TOPK_MOE_HOSTED_N_EXPERT) {
         uint8_t * ring = moe_route_trace_ring(st, st->device->physical);
