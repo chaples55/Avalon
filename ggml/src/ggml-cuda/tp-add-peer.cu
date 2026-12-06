@@ -43,10 +43,14 @@ static void      * g_tp_eager_pay[2][4]    = {};
 static void      * g_tp_eager_dev[2][4]    = {};
 static half      * g_tp_eager_f16[2]       = {nullptr, nullptr};
 static void      * g_tp_eager_q8_out[2][2] = {};
-static void      * g_tp_eager_q8_in[2]     = {nullptr, nullptr};
+static void      * g_tp_eager_q8_in[2][2]  = {};
 static cudaStream_t g_tp_d2h_stream[2]     = {nullptr, nullptr};
+static cudaStream_t g_tp_h2d_stream[2]     = {nullptr, nullptr};
 static cudaEvent_t  g_tp_quant_ev[2][2]    = {};
 static cudaEvent_t  g_tp_d2h_ev[2][2]      = {};
+static cudaEvent_t  g_tp_h2d_ev[2][2]      = {};
+static cudaEvent_t  g_tp_add_ev[2][2]      = {};
+static bool         g_tp_add_ev_used[2][2] = {};
 static std::atomic<uint64_t> g_tp_eager_seq[2] = {{0}, {0}};
 static uint64_t    g_tp_eager_local[2]     = {0, 0};
 
@@ -155,13 +159,12 @@ static bool tp_eager_ensure_locked(int dev_idx, int self_idx, bool need_f16, boo
     }
     ggml_cuda_set_device(dev_idx);
     if (need_q8) {
-        if (!g_tp_eager_q8_in[self_idx]) {
-            if (cudaMalloc(&g_tp_eager_q8_in[self_idx], q8_bytes) != cudaSuccess) {
+        for (int b = 0; b < 2; ++b) {
+            if (!g_tp_eager_q8_in[self_idx][b] &&
+                cudaMalloc(&g_tp_eager_q8_in[self_idx][b], q8_bytes) != cudaSuccess) {
                 (void) cudaGetLastError();
                 return false;
             }
-        }
-        for (int b = 0; b < 2; ++b) {
             if (!g_tp_eager_q8_out[self_idx][b] &&
                 cudaMalloc(&g_tp_eager_q8_out[self_idx][b], q8_bytes) != cudaSuccess) {
                 (void) cudaGetLastError();
@@ -177,9 +180,24 @@ static bool tp_eager_ensure_locked(int dev_idx, int self_idx, bool need_f16, boo
                 (void) cudaGetLastError();
                 return false;
             }
+            if (!g_tp_h2d_ev[self_idx][b] &&
+                cudaEventCreateWithFlags(&g_tp_h2d_ev[self_idx][b], cudaEventDisableTiming) != cudaSuccess) {
+                (void) cudaGetLastError();
+                return false;
+            }
+            if (!g_tp_add_ev[self_idx][b] &&
+                cudaEventCreateWithFlags(&g_tp_add_ev[self_idx][b], cudaEventDisableTiming) != cudaSuccess) {
+                (void) cudaGetLastError();
+                return false;
+            }
         }
         if (!g_tp_d2h_stream[self_idx] &&
             cudaStreamCreateWithFlags(&g_tp_d2h_stream[self_idx], cudaStreamNonBlocking) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        if (!g_tp_h2d_stream[self_idx] &&
+            cudaStreamCreateWithFlags(&g_tp_h2d_stream[self_idx], cudaStreamNonBlocking) != cudaSuccess) {
             (void) cudaGetLastError();
             return false;
         }
@@ -680,6 +698,7 @@ static __global__ void tp_exchange_spin_kernel(
     }
 }
 
+// F2.3: Vectorized 8-lane/block (float4 load, 32-bit packed q8 store) Q8_0 prefill quantizer
 static __global__ void tp_f32_to_q8_0_kernel(
         const float * __restrict__ src,
         void        * __restrict__ dst_raw,
@@ -687,27 +706,33 @@ static __global__ void tp_f32_to_q8_0_kernel(
         const int scales_bytes) {
     const int r = blockIdx.x;
     const int tid = threadIdx.x;
-    const int group = tid >> 5;
-    const int lane  = tid & 31;
-    const int n_groups = blockDim.x >> 5;
+    const int grp = tid >> 3;
+    const int sub = tid & 7;
+    const int n_grps = blockDim.x >> 3;
     const int nb_row = n_embd >> 5;
 
-    const float * srow = src + (size_t) r * n_embd;
-    half        * dout = (half *) dst_raw + (size_t) r * nb_row;
-    int8_t      * qout = (int8_t *) ((char *) dst_raw + scales_bytes) + (size_t) r * n_embd;
+    const float4 * srow4 = (const float4 *) (src + (size_t) r * n_embd);
+    half         * dout  = (half *) dst_raw + (size_t) r * nb_row;
+    uint32_t     * qout4 = (uint32_t *) ((char *) dst_raw + scales_bytes + (size_t) r * n_embd);
 
-    for (int b = group; b < nb_row; b += n_groups) {
-        const float v = srow[b * 32 + lane];
-        const float amax = warp_reduce_max<32>(fabsf(v));
-        const float d = amax / 127.0f;
+    for (int b = grp; b < nb_row; b += n_grps) {
+        const float4 v = srow4[b * 8 + sub];
+        float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+        amax = warp_reduce_max<8>(amax);
+        const float d  = amax / 127.0f;
         const float id = amax == 0.0f ? 0.0f : 127.0f / amax;
-        if (lane == 0) {
+        if (sub == 0) {
             dout[b] = __float2half(d);
         }
-        qout[b * 32 + lane] = (int8_t) (amax == 0.0f ? 0 : __float2int_rn(v * id));
+        const uint32_t q0 = (uint8_t) (int8_t) (amax == 0.0f ? 0 : __float2int_rn(v.x * id));
+        const uint32_t q1 = (uint8_t) (int8_t) (amax == 0.0f ? 0 : __float2int_rn(v.y * id));
+        const uint32_t q2 = (uint8_t) (int8_t) (amax == 0.0f ? 0 : __float2int_rn(v.z * id));
+        const uint32_t q3 = (uint8_t) (int8_t) (amax == 0.0f ? 0 : __float2int_rn(v.w * id));
+        qout4[b * 8 + sub] = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
     }
 }
 
+// F2.3: Vectorized 8-lane/block (float4 load/store, 32-bit packed q8 load) Q8_0 prefill adder
 static __global__ void tp_eager_add_q8_0_kernel(
         const float * __restrict__ self,
         float       * __restrict__ dst,
@@ -728,18 +753,27 @@ static __global__ void tp_eager_add_q8_0_kernel(
         return;
     }
     const int tid = threadIdx.x;
-    const int group = tid >> 5;
-    const int lane  = tid & 31;
-    const int n_groups = blockDim.x >> 5;
+    const int grp = tid >> 3;
+    const int sub = tid & 7;
+    const int n_grps = blockDim.x >> 3;
     const int nb_row = n_embd >> 5;
 
-    const half   * din = (const half *) q8_in + (size_t) r * nb_row;
-    const int8_t * qin = (const int8_t *) ((const char *) q8_in + scales_bytes) + (size_t) r * n_embd;
+    const half     * din  = (const half *) q8_in + (size_t) r * nb_row;
+    const uint32_t * qin4 = (const uint32_t *) ((const char *) q8_in + scales_bytes + (size_t) r * n_embd);
+    const float4   * s4p  = (const float4 *) srow;
+    float4         * o4p  = (float4 *) orow;
 
-    for (int b = group; b < nb_row; b += n_groups) {
+    for (int b = grp; b < nb_row; b += n_grps) {
         const float scale = __half2float(din[b]);
-        const int idx = b * 32 + lane;
-        orow[idx] = srow[idx] + scale * (float) qin[idx];
+        const int idx4 = b * 8 + sub;
+        const uint32_t q4 = qin4[idx4];
+        const float4 s4 = s4p[idx4];
+        float4 o4;
+        o4.x = s4.x + scale * (float) (int8_t) (q4      );
+        o4.y = s4.y + scale * (float) (int8_t) (q4 >>  8);
+        o4.z = s4.z + scale * (float) (int8_t) (q4 >> 16);
+        o4.w = s4.w + scale * (float) (int8_t) (q4 >> 24);
+        o4p[idx4] = o4;
     }
 }
 
@@ -825,39 +859,48 @@ static __global__ void tp_exchange_spin_1blk_kernel(
     __threadfence_system();
     __syncthreads();
 
+    // F2.3 (2P.4b): publish all per-row seq flags (1 cache line, compatible with qwen4_hc_tp_stage),
+    // then spin with ONLY tid == 0 (cuts system-scope PCIe acquire polling traffic by n_tokens x).
     if (tid < n_tokens) {
         const uint32_t mine_r = s_mine[tid];
         uint32_t * my_seq_r   = &seq[self_idx * n_max + tid];
-        uint32_t * peer_seq_r = &seq[(1 - self_idx) * n_max + tid];
 #if defined(GGML_USE_HIP)
         __hip_atomic_store(my_seq_r, mine_r, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
 #else
         *(volatile uint32_t *) my_seq_r = mine_r;
-        __threadfence_system();
 #endif
+    }
+#if !defined(GGML_USE_HIP)
+    if (tid == 0) {
+        __threadfence_system();
+    }
+#endif
+    if (tid == 0) {
         if constexpr (record_time) {
-            if (tid == 0) {
-                t_after_write = tp_gpu_clock();
-            }
+            t_after_write = tp_gpu_clock();
         }
         const uint64_t t0 = tp_gpu_clock();
         uint32_t iters = 0;
-        while (true) {
+        int next_r = 0;
+        while (next_r < n_tokens) {
+            uint32_t * peer_seq_r = &seq[(1 - self_idx) * n_max + next_r];
+            const uint32_t mine_r = s_mine[next_r];
 #if defined(GGML_USE_HIP)
             const uint32_t peer = __hip_atomic_load(peer_seq_r, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
 #else
             const uint32_t peer = *(volatile uint32_t *) peer_seq_r;
 #endif
             if ((int32_t) (peer - mine_r) >= 0) {
-                break;
+                ++next_r;
+                continue;
             }
             if ((++iters & 15u) == 0u) {
                 const uint64_t now_t = tp_gpu_clock();
                 if (now_t > t0 && (now_t - t0) > wait_ticks) {
-                    atomicExch(&s_ok, 0);
+                    s_ok = 0;
                     if (atomicCAS(&hdr->err, 0u, 1u) == 0u) {
                         hdr->rank = self_idx;
-                        hdr->row  = tid;
+                        hdr->row  = next_r;
                         hdr->mine = mine_r;
                         hdr->peer = peer;
                         __threadfence_system();
@@ -1040,36 +1083,43 @@ static __global__ void tp_exchange_spin_1blk_q8_kernel(
     if (PHASE != 2 && tid < n_tokens) {
         const uint32_t mine_r = s_mine[tid];
         uint32_t * my_seq_r   = &seq[self_idx * n_max + tid];
-        uint32_t * peer_seq_r = &seq[(1 - self_idx) * n_max + tid];
 #if defined(GGML_USE_HIP)
         __hip_atomic_store(my_seq_r, mine_r, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
 #else
         *(volatile uint32_t *) my_seq_r = mine_r;
-        __threadfence_system();
 #endif
+    }
+#if !defined(GGML_USE_HIP)
+    if (PHASE != 2 && tid == 0) {
+        __threadfence_system();
+    }
+#endif
+    if (PHASE != 2 && tid == 0) {
         if constexpr (record_time) {
-            if (tid == 0) {
-                t_after_write = tp_gpu_clock();
-            }
+            t_after_write = tp_gpu_clock();
         }
         const uint64_t t0 = tp_gpu_clock();
         uint32_t iters = 0;
-        while (PHASE == 0) {
+        int next_r = 0;
+        while (PHASE == 0 && next_r < n_tokens) {
+            uint32_t * peer_seq_r = &seq[(1 - self_idx) * n_max + next_r];
+            const uint32_t mine_r = s_mine[next_r];
 #if defined(GGML_USE_HIP)
             const uint32_t peer = __hip_atomic_load(peer_seq_r, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
 #else
             const uint32_t peer = *(volatile uint32_t *) peer_seq_r;
 #endif
             if ((int32_t) (peer - mine_r) >= 0) {
-                break;
+                ++next_r;
+                continue;
             }
             if ((++iters & 15u) == 0u) {
                 const uint64_t now_t = tp_gpu_clock();
                 if (now_t > t0 && (now_t - t0) > wait_ticks) {
-                    atomicExch(&s_ok, 0);
+                    s_ok = 0;
                     if (atomicCAS(&hdr->err, 0u, 1u) == 0u) {
                         hdr->rank = self_idx;
-                        hdr->row  = tid;
+                        hdr->row  = next_r;
                         hdr->mine = mine_r;
                         hdr->peer = peer;
                         __threadfence_system();
@@ -1395,18 +1445,46 @@ void ggml_cuda_op_tp_add_peer(ggml_backend_cuda_context & ctx, ggml_tensor * dst
                     __builtin_ia32_pause();
 #endif
                 }
-                if (pipe_pre && c + 1 < n_chunks) {
-                    start_d2h(c + 1);
-                }
-                if (ok) {
-                    CUDA_CHECK(cudaMemcpyAsync(g_tp_eager_q8_in[self_idx], g_tp_eager_pay[1 - self_idx][slot],
-                        tbytes, cudaMemcpyHostToDevice, ctx.stream()));
-                }
-                tp_eager_add_q8_0_kernel<<<rows, 256, 0, ctx.stream()>>>(
-                    self_d, dst_d, g_tp_eager_q8_in[self_idx], n_embd, sbytes, row0, ok ? 1 : 0);
-                CUDA_CHECK(cudaGetLastError());
-                if (!pipe_pre && c + 1 < n_chunks) {
-                    start_d2h(c + 1);
+                static const bool fulldup = !getenv("GGML_TP_PREFILL_FULLDUP") || atoi(getenv("GGML_TP_PREFILL_FULLDUP")) != 0;
+                if (fulldup) {
+                    // F2.3 (2P.4c): Kick off H2D(c) immediately on dedicated h2d_stream so it overlaps
+                    // quant(c+1) on ctx.stream() AND D2H(c+1) on d2h_stream (full-duplex PCIe SDMA!).
+                    if (ok) {
+                        if (g_tp_add_ev_used[self_idx][buf]) {
+                            CUDA_CHECK(cudaStreamWaitEvent(g_tp_h2d_stream[self_idx], g_tp_add_ev[self_idx][buf], 0));
+                        }
+                        CUDA_CHECK(cudaMemcpyAsync(g_tp_eager_q8_in[self_idx][buf], g_tp_eager_pay[1 - self_idx][slot],
+                            tbytes, cudaMemcpyHostToDevice, g_tp_h2d_stream[self_idx]));
+                        CUDA_CHECK(cudaEventRecord(g_tp_h2d_ev[self_idx][buf], g_tp_h2d_stream[self_idx]));
+                    }
+                    if (pipe_pre && c + 1 < n_chunks) {
+                        start_d2h(c + 1);
+                    }
+                    if (ok) {
+                        CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), g_tp_h2d_ev[self_idx][buf], 0));
+                    }
+                    tp_eager_add_q8_0_kernel<<<rows, 256, 0, ctx.stream()>>>(
+                        self_d, dst_d, g_tp_eager_q8_in[self_idx][buf], n_embd, sbytes, row0, ok ? 1 : 0);
+                    CUDA_CHECK(cudaGetLastError());
+                    CUDA_CHECK(cudaEventRecord(g_tp_add_ev[self_idx][buf], ctx.stream()));
+                    g_tp_add_ev_used[self_idx][buf] = true;
+                    if (!pipe_pre && c + 1 < n_chunks) {
+                        start_d2h(c + 1);
+                    }
+                } else {
+                    if (pipe_pre && c + 1 < n_chunks) {
+                        start_d2h(c + 1);
+                    }
+                    if (ok) {
+                        CUDA_CHECK(cudaMemcpyAsync(g_tp_eager_q8_in[self_idx][0], g_tp_eager_pay[1 - self_idx][slot],
+                            tbytes, cudaMemcpyHostToDevice, ctx.stream()));
+                    }
+                    tp_eager_add_q8_0_kernel<<<rows, 256, 0, ctx.stream()>>>(
+                        self_d, dst_d, g_tp_eager_q8_in[self_idx][0], n_embd, sbytes, row0, ok ? 1 : 0);
+                    CUDA_CHECK(cudaGetLastError());
+                    if (!pipe_pre && c + 1 < n_chunks) {
+                        start_d2h(c + 1);
+                    }
                 }
             }
             return;
