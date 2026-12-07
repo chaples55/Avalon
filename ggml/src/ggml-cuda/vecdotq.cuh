@@ -1813,3 +1813,79 @@ static __device__ __forceinline__ float vec_dot_iq3_ks_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iiqs) {
     return vec_dot_iq3_ks_q8_1_words(iq3_ks_load(vbq, kbx, iiqs), bq8_1, iiqs);
 }
+// iq4_ks (Avalon: ik_llama.cpp's IQ4_KS codebook, scale, and block layout): thread iqs = iiqs/4 (0..7) takes one
+// block of 32. The scale byte holds the 7-bit signed scale (2*ls - 127, bits 1-7) plus the grid bit (bit 0); the
+// nibbles are weight j in the low half of qs[j] and weight j+16 in its high half, so 4 words per thread dp4a
+// against the single q8_1 block covering the same 32 weights (ds.x first half, ds.y second).
+#define VDR_IQ4_KS_Q8_1_MMVQ 4
+#define VDR_IQ4_KS_Q8_1_MMQ  4
+
+// 4 nibbles (0..15, one per byte) -> 4 packed int8 via iq4k_values row 0 using 3 hardware byte permutes
+static __device__ __forceinline__ uint32_t ggml_cuda_iq4k_table16(const uint32_t x) {
+    constexpr uint32_t t0 = 0xBFAD9881u; // -127, -104,  -83,  -65
+    constexpr uint32_t t1 = 0xF6EADDCFu; //  -49,  -35,  -22,  -10
+    constexpr uint32_t t2 = 0x26190D01u; //   +1,  +13,  +25,  +38
+    constexpr uint32_t t3 = 0x71594535u; //  +53,  +69,  +89, +113
+    const uint32_t p = x & 0x07070707u;
+    const uint32_t a = (uint32_t) ggml_cuda_perm8(t1, t0, p);
+    const uint32_t b = (uint32_t) ggml_cuda_perm8(t3, t2, p);
+    return (uint32_t) ggml_cuda_perm8(b, a, ((x >> 1) & 0x04040404u) | 0x03020100u);
+}
+
+// Pre-decoded IQ4_KS lane weights (32 weights across 4 sub-blocks), reusable across grouped columns (nc >= 2)
+struct iq4_ks_decoded {
+    int   w_lo[4];
+    int   w_hi[4];
+    int   ls[4];
+    float d;
+};
+
+static __device__ __forceinline__ iq4_ks_decoded iq4_ks_decode(
+    const void * __restrict__ vbq, const int & kbx, const int & iiqs) {
+    const block_iq4_ks * const bq4 = (const block_iq4_ks *) vbq + kbx;
+    const int iqs   = iiqs / 4;
+    const int ib128 = iqs / 4;
+    const int il8   = iqs % 4;
+
+    iq4_ks_decoded dec;
+    dec.d = bq4->d;
+    // block_iq4_ks = 140 bytes (4B aligned), offsetof(scales) = 4, offsetof(qs) = 12
+    const uint32_t sc4 = ((const uint32_t *) bq4->scales)[ib128];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int sub = 4*ib128 + j;
+        const uint32_t sbj = (sc4 >> (8*j)) & 0xffu;
+        // row 1 of iq4k_values == row 0 + 4 on all 16 entries; max unsigned byte in row 0 is 0xF6 (246), so +4 has zero carry!
+        const uint32_t g_add = (sbj & 1u) ? 0x04040404u : 0u;
+        const uint32_t word = (uint32_t) ((const int *) (bq4->qs + 16*sub))[il8];
+        dec.w_lo[j] = (int) (ggml_cuda_iq4k_table16(word)      + g_add);
+        dec.w_hi[j] = (int) (ggml_cuda_iq4k_table16(word >> 4) + g_add);
+        dec.ls[j]   = (int) (sbj & 254u) - 127;
+    }
+    return dec;
+}
+
+static __device__ __forceinline__ float vec_dot_iq4_ks_decoded(
+    const iq4_ks_decoded & dec, const block_q8_1 * __restrict__ bq8_1, const int & iiqs) {
+    const int iqs   = iiqs / 4;
+    const int ib128 = iqs / 4;
+    const int il8   = iqs % 4;
+
+    float sum = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int sub = 4*ib128 + j;
+        const int q8_lo = ((const int *) bq8_1[sub].qs)[il8];
+        const int q8_hi = ((const int *) bq8_1[sub].qs)[il8 + 4];
+        int sumi = ggml_cuda_dp4a(dec.w_lo[j], q8_lo, 0);
+        sumi     = ggml_cuda_dp4a(dec.w_hi[j], q8_hi, sumi);
+        // |ls| <= 127, |sumi| <= 8*127*127 = 129,032 -> |ls * sumi| < 2^24 (exact in __mul24 & float!)
+        sum += __low2float(bq8_1[sub].ds) * (float) __mul24(dec.ls[j], sumi);
+    }
+    return dec.d * sum;
+}
+
+static __device__ __forceinline__ float vec_dot_iq4_ks_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iiqs) {
+    return vec_dot_iq4_ks_decoded(iq4_ks_decode(vbq, kbx, iiqs), bq8_1, iiqs);
+}
