@@ -4241,6 +4241,53 @@ void ggml_vec_dot_iq6_k_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
 #endif
 }
 
+// iq4_ks: the grid values span -127..117, too wide for the maddubs pair trick the iq3_ks kernel uses, so widen
+// to int16: nibbles expand through pshufb to int8 grid values in natural order (lo = weights 0..15, hi = 16..31),
+// madd_epi16 keeps the products exact, and the per-block signed scale folds into an 8-lane int32 accumulator.
+void ggml_vec_dot_iq4_ks_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+    assert(n % QK_K == 0);
+#if defined __AVX2__
+    const block_iq4_ks * GGML_RESTRICT x = vx;
+    const block_q8_K   * GGML_RESTRICT y = vy;
+    const int nb = n / QK_K;
+
+    const __m128i m4 = _mm_set1_epi8(0xf);
+    const __m128i vn = _mm_loadu_si128((const __m128i *) iq4k_values);
+    const __m128i vs = _mm_loadu_si128((const __m128i *) (iq4k_values + 16));
+
+    float sumf = 0;
+    for (int ibl = 0; ibl < nb; ++ibl) {
+        const float d = x[ibl].d;
+        __m256i sumi_v = _mm256_setzero_si256();
+        for (int ib32 = 0; ib32 < QK_K/32; ++ib32) {
+            const uint8_t sb = x[ibl].scales[ib32];
+            const __m128i tab = (sb & 1) ? vs : vn;
+            const __m256i ls_v = _mm256_set1_epi32((int)(sb & 254) - 127);
+            const __m128i qs = _mm_loadu_si128((const __m128i *) (x[ibl].qs + 16*ib32));
+            const __m128i v_lo = _mm_shuffle_epi8(tab, _mm_and_si128(qs, m4));
+            const __m128i v_hi = _mm_shuffle_epi8(tab, _mm_and_si128(_mm_srli_epi16(qs, 4), m4));
+            const int8_t * yq = y[ibl].qs + 32*ib32;
+            const __m256i p = _mm256_add_epi32(
+                    _mm256_madd_epi16(_mm256_cvtepi8_epi16(v_lo),
+                                      _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *) (yq)))),
+                    _mm256_madd_epi16(_mm256_cvtepi8_epi16(v_hi),
+                                      _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *) (yq + 16)))));
+            // max |lane(p)| <= 4*127*127 = 64,516; *127 * 8 <= 65.5M << 2^31-1 (exact int32)
+            sumi_v = _mm256_add_epi32(sumi_v, _mm256_mullo_epi32(p, ls_v));
+        }
+        sumf += d * y[ibl].d * hsum_i32_8(sumi_v);
+    }
+    *s = sumf;
+#else
+    ggml_vec_dot_iq4_ks_q8_K_generic(n, s, bs, vx, bx, vy, by, nrc);
+#endif
+}
+
 void ggml_vec_dot_iq4_nl_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     assert(nrc == 1);
     UNUSED(nrc);
