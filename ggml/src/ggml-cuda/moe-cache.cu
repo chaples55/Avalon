@@ -15855,7 +15855,7 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
     // kernel into the context's reuse buffer (no quantization kernel after it: replay 19k T=3 -0.1 %, -0.4 % with the
     // second stream; the same bytes as quantize_row_q8_1_cuda)
     block_q8_1 * d_act8 = (block_q8_1 *) ggml_cuda_q8_1_claim(ctx, (const float *) act->data, n_embd, n_embd,
-                                         n_tokens * n_embd, n_tokens * n_embd, padded_embd, n_tokens, 1, 1, side4);
+                                         n_tokens * n_embd, n_tokens * n_embd, padded_embd, n_tokens, 1, 1, side4 || want_side5);
     cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
     const bool is_capturing = cudaStreamIsCapturing(stream, &capture) == cudaSuccess && capture != cudaStreamCaptureStatusNone;
     (void) cudaGetLastError();
@@ -15948,6 +15948,10 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
             if (!logged_s5.exchange(true)) {
                 fprintf(stderr, "[moe-cache] F3.3 SHEXP_STREAM=5 active: event-based lock-free stream1 overlap with GPU_FAST + sgate\n");
             }
+        } else {
+            // Ensure stream1 is joined back onto stream even on launch failure so graph capture stays closed.
+            CUDA_CHECK(cudaEventRecord(ev[1], stream1));
+            CUDA_CHECK(cudaStreamWaitEvent(stream, ev[1], 0));
         }
     }
 
@@ -16158,6 +16162,7 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
         GGML_ASSERT(sx_on);
         side_kernels = true;
     }
+    // side5_active joins stream 1 via side5_ev_join BEFORE k_moe_hosted_merge launches, so sgate cannot race with stream 1.
     const moe_sgate_args sg = moe_sgate_find(ctx, cgraph, i, act, down, (int) n_tokens, side || side4);
     if (side4 && !side_kernels) {
         k_side_wait<<<1, 1, 0, stream1>>>(d_side, 1);   // one pause (~3 us) between two reads of the counter
