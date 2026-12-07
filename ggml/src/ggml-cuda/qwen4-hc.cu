@@ -1901,8 +1901,25 @@ static bool qwen4_hc_match_k3(const ggml_cgraph * cgraph, int i, qwen4_hc_span &
 
 // ---------------------------------------------------------------- entry
 
+bool ggml_cuda_qwen4_hc_k1_at(const ggml_cgraph * cgraph, int i);
+
 void ggml_cuda_qwen4_hc_alloc_deps(const ggml_cgraph * cgraph, void (*add)(void *, ggml_tensor *, ggml_tensor *), void * user) {
+    static const bool tp_k1_deps = !getenv("GGML_TP_FUSE_K1_DEPS") || atoi(getenv("GGML_TP_FUSE_K1_DEPS")) != 0;
     for (int i = 0; i < cgraph->n_nodes; i++) {
+        if (tp_k1_deps && cgraph->nodes[i]->op == GGML_OP_TP_ADD_PEER && cgraph->nodes[i]->src[0] &&
+                ggml_nrows(cgraph->nodes[i]->src[0]) <= QWEN4_HC_MAX_TOKENS) {
+            int k1 = i + 1;
+            while (k1 < cgraph->n_nodes && qwen4_hc_is_view(cgraph->nodes[k1])) {
+                ++k1;
+            }
+            if (ggml_cuda_qwen4_hc_k1_at(cgraph, k1) && cgraph->nodes[k1 + 3]->src[0] == cgraph->nodes[i]) {
+                // F3.4a: keep TP input/output alive across K1 outputs (post_n, mul_n) so ggml-alloc
+                // does not alias them and block Tier 3.1 TP+K1+K2 fusion (58/96 -> 94/96).
+                add(user, cgraph->nodes[i]->src[0], cgraph->nodes[k1 + 3]);
+                add(user, cgraph->nodes[i]->src[0], cgraph->nodes[k1 + 5]);
+                add(user, cgraph->nodes[i],         cgraph->nodes[k1 + 5]);
+            }
+        }
         qwen4_hc_span span;
         if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT && qwen4_hc_match_k3(cgraph, i, span)) {
             ggml_tensor * mm  = cgraph->nodes[span.idx[0]];
