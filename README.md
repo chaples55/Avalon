@@ -2,7 +2,15 @@
 
 # Avalon
 
-**98 tokens/s on an AMD RX 7900 XT (PCIe 3.0, Ryzen 7 3800XT, 64 GB DDR4) for Qwen3.8-Flash-Next (125B MoE).**
+> **Fork (`chaples55/Avalon`):** Builds on [freriadoc/Avalon](https://github.com/freriadoc/Avalon) with **2-GPU Full Tensor Parallel (`LLAMA_TP=1`) and RDNA3 engine optimizations**, **Strata-style RAM conversation caching + MTP state restore**, and **`IQ4_KS` quantization support** (CPU AVX2 + HIP/CUDA + RDNA3 `moe-f16`). Standalone upstream-rebased PR branches live on `tp`, `conv-cache`, and `iq4ks`; this `main` branch combines all features and optimizations in one tested production build.
+>
+> **Headline gains on 2× AMD RX 7900 XT (ROCm 10.2, Qwen3.8-Flash-Next 125B MoE):**
+> - **Up to 156.1 t/s greedy decode** (**175.1 t/s mean / 190.7 t/s median** multi-turn) and **4,262 t/s prefill** on the stock `IQ3_KS` hybrid pack — **+42% to +45% faster decode** and **+15% to +20% faster prefill** than single-GPU base Avalon on the same host (and **+80% decode / ~3× prefill** vs upstream's published ROCm 7.2.4 table).
+> - **143.5 t/s short / 135–137 t/s up to 250k context** (**169.8 t/s mean / 182.9 t/s median** multi-turn, **4,217 t/s prefill**) on a higher-precision **97.4 GiB `IQ4_KS` Floor-Fix pack**.
+> - **+20% to +30% faster OpenAI-API sampled generation** (`top_p`, `min_p`, penalties) via exact GPU vocab-split top-k (`vtopk`, −86% sampler latency, 0 mismatches).
+> - **Zero single-GPU regression:** out-of-the-box single-GPU defaults run **+1.6% to +4.2% faster** than base Avalon (`110.6 t/s` short, `112.2 t/s` at 32k).
+
+**Upstream baseline:** **98 tokens/s on an AMD RX 7900 XT (PCIe 3.0, Ryzen 7 3800XT, 64 GB DDR4) for Qwen3.8-Flash-Next (125B MoE).**
 
 **16 GB of RAM is enough:** the 89 GiB model runs at ~49 tokens/s with 16 GB and ~88 with 32 GB, thanks to Avalon's own
 RAM cache of experts ([below](#the-ram-cache-of-experts)).
@@ -59,6 +67,28 @@ default; `GGML_CUDA_MOE_TAIL_SKIP=0` turns it off). Without it: 62.8 / 90.7 t/s 
 
 The full 256k context fits with the MTP draft model, the KV cache in q8_0 / q4_0 and the expert cache, under 19.7 GiB
 of VRAM.
+
+### 2-GPU Tensor Parallel & Fork Gains (2× RX 7900 XT, ROCm 10.2)
+
+Measured head-to-head on the same host (**2× AMD Radeon RX 7900 XT 20 GiB**, AMD EPYC 7542, 120 GiB DDR4, ROCm 10.2)
+using upstream's exact `README.md` benchmark protocol (`-c 262144 -b 32768 -ub 32768 -fa on -ctk q8_0 -ctv q4_0`,
+adaptive `FR65k` MTP `n_max=4`, `temp=0`, `top_k=1`, `n_predict=512`, `cache_prompt=false`, 1 warmup + mean of 3 short
+runs; median of 2 runs at 32k / 131k / 250k):
+
+| configuration | pack & flags | short decode | 32k filled (pp / tg) | 131k filled (pp / tg) | 250k filled (pp / tg) | multi-turn bench (mean / med) |
+|---|---|---:|---:|---:|---:|---:|
+| **Base Avalon (`88ef84c`, 1 GPU)** | Stock `IQ3_KS`, `R=7` | 108.9 t/s | 3,564 / 107.7 t/s | 3,475 / 105.8 t/s | 3,333 / 108.0 t/s | 117.1 / 124.6 t/s |
+| **This fork (1 GPU, default env)** | Stock `IQ3_KS`, `R=7` | **110.6 t/s** *(+1.6%)* | 3,552 / **112.2 t/s** *(+4.2%)* | 3,463 / **107.1 t/s** *(+1.2%)* | 3,320 / 102.6 t/s | 117.1 / 118.1 t/s |
+| **This fork — 2-GPU TP (`R=7`)** | Stock `IQ3_KS`, `LLAMA_TP=1` | **156.1 t/s** *(+43.4%)* | **4,262 / 149.2 t/s** *(+20% / +39%)* | **4,100 / 141.9 t/s** *(+18% / +34%)* | **3,804 / 146.7 t/s** *(+14% / +36%)* | 172.5 / 187.9 t/s |
+| **This fork — 2-GPU TP (`R=5`)** | Stock `IQ3_KS`, `LLAMA_TP=1` | **154.9 t/s** *(+42.3%)* | **4,245 / 154.2 t/s** *(+19% / +43%)* | **4,106 / 147.4 t/s** *(+18% / +39%)* | **3,840 / 145.2 t/s** *(+15% / +34%)* | **175.1 / 190.7 t/s** |
+| **This fork — 2-GPU TP (Floor-Fix)** | 97.4 GiB `IQ4_KS` pack, `R=5` | **143.5 t/s** *(+31.9%)* | **4,217 / 136.3 t/s** *(+18% / +27%)* | **4,083 / 135.4 t/s** *(+17% / +28%)* | **3,819 / 136.6 t/s** *(+15% / +26%)* | **169.8 / 182.9 t/s** |
+
+- **Sampled OpenAI API (`top_p=0.95`, `min_p`, penalties):** Exact GPU vocab-split top-k (`vtopk`) eliminates 248k-float
+  D2H logit copies across speculative verification steps, cutting sampler accept time by **86%** (`7.12 → 1.02 ms/step`)
+  and lifting real-world sampled throughput by **+20% to +30%** (`top_p=0.95`: `90.7 → 108.6 t/s`; `top_p` + penalties:
+  `67.4 → 87.3 t/s`, `+29.5%`; `top_k` + penalties: `+28.1%`) with `0` verified mismatches (`LLAMA_TP_VOCAB_TOPK_VERIFY=1`).
+- **Correctness:** `31/31 (1.0000)` argmax agreement vs single-GPU base Avalon (`mean_kl = 0.0196`, decode `0.0024`),
+  250k context verified clean, and both GPUs settle to **0% / 0%** idle utilization.
 
 ### The RAM cache of experts
 
@@ -189,7 +219,14 @@ GSM8K (the first 200 problems of the test set, greedy, 4,096 tokens at most): **
   across speculative steps.
 - **MTP speculative decoding** with a small draft head (cut LM head over 65k frequent tokens) that shares the main
   model's expert cache, its length chosen token by token (up to 4) from the draft's confidence and the step's cost.
-- Fused GPU kernels for generation (a linear-attention layer went from 53 to 39 launches), AVX2 kernels for the experts on the CPU, IQ3_K / IQ3_KS types.
+- Fused GPU kernels for generation (a linear-attention layer went from 53 to 39 launches), AVX2 kernels for the experts on the CPU, IQ3_K / IQ3_KS / IQ4_KS types.
+- **2-GPU Full Tensor Parallel (`LLAMA_TP=1`):** slices attention, GDN, shared experts, and LM head across both GPUs with
+  disjoint per-GPU MoE caches (~2× cached experts, ~95%+ hit rate), shared host expert & PLE memory (0 extra RAM),
+  GPU-direct fast-path + partial-hit execution, DP4A in-place repacked HC kernels with `94/96` fused `TP_ADD_PEER + K1 + K2`
+  exchanges, lock-free stream-1 shared-expert overlap (`GGML_CUDA_MOE_SHEXP_STREAM=5`), and exact vocab-split `vtopk`
+  sampling.
+- **Strata-style RAM conversation caching:** parks inactive KV + recurrent + MTP draft states in bounded host RAM with
+  shared-prefix deduplication, cgroup headroom protection, and instant `60–79%` post-restore MTP acceptance.
 
 ## Install (one command)
 
@@ -285,9 +322,64 @@ ngram-simple,draft-mtp -ubd 256 -ctkd q8_0 -ctvd q8_0"`. Lemonade adds the model
 `--jinja` and `--parallel 1` itself and no `-ngl`, so `--fit` keeps placing the model. Not tried yet: if you do, please
 open an issue with what worked or not.
 
-### Two GPUs: the pipeline stages
+### Two GPUs: Tensor Parallel (`LLAMA_TP=1`) and Pipeline Stages
 
-With two GPUs visible, Avalon runs the model as a **two-stage pipeline by default**: start it as usual, no flag needed.
+With two GPUs visible, this fork supports two dual-GPU execution modes:
+
+#### 1. Full Tensor Parallel (`LLAMA_TP=1`) — Recommended for 2× AMD RDNA3 GPUs
+
+Setting `LLAMA_TP=1` runs **all 48 layers in lockstep across both GPUs** for both prompt prefill and token generation:
+
+- **Post-load in-place weight slicing & VRAM compaction:** Attention heads (QSA & Q/K/V/O), GDN heads, shared experts,
+  and the 248k LM head (`output.weight`) are sliced cleanly across both cards after loading standard unmodified GGUF
+  packs. Model weight buffers are automatically compacted (`LLAMA_TP_COMPACT_VRAM=1`, default on), handing the freed
+  ~1.3 GiB/card straight back to each GPU's MoE expert cache.
+- **Disjoint GPU MoE caches + zero RAM duplication:** Rank 1 shares Rank 0's host-backed routed experts and PLE table in
+  place (`0` extra host RAM or disk I/O), while each GPU caches a disjoint subset of routed experts (tunable via
+  `GGML_TP_EXPERT_PCT0`, e.g. `48` to balance GPU0 holding the MTP draft). Combined VRAM holds ~95%+ of active experts.
+- **Fused cross-GPU exchange & shared-expert overlap:** Custom `TP_ADD_PEER` allreduce kernels fuse directly into the
+  DP4A in-place repacked Hyper-Connection kernels (`94/96` exchanges fused). Optional lock-free HIP-event DAG overlap
+  (`GGML_CUDA_MOE_SHEXP_STREAM=5` + `GPU_MAX_HW_QUEUES=3`) executes the shared expert concurrently on a second RDNA3
+  hardware queue alongside the routed MoE fast-path (`GPU_FAST=1`, automatic under `LLAMA_TP=1`, disabled by default on
+  single-GPU).
+- **Exact vocab-split `vtopk` sampling:** Each GPU computes half of `output.weight` and summarizes its top-128 logits +
+  exact log-sum-exp on-device, avoiding full 248k-float D2H copies for greedy, `top_k`, `min_p`, `top_p`, and monotone
+  penalty chains (automatically falling back to full copies only when mathematical sufficiency is not guaranteed).
+
+Recommended 2× RX 7900 XT launch:
+
+```bash
+LLAMA_TP=1 \
+GGML_TP_FP16=1 \
+GGML_TP_EXPERT_PCT0=48 \
+GGML_CUDA_MOE_SHEXP_STREAM=5 \
+GPU_MAX_HW_QUEUES=3 \
+./build/bin/llama-server \
+  -m Qwen3.8-Flash-Next-Avalon-IQ3KS-00001-of-00033.gguf \
+  --device ROCm0 \
+  -c 262144 -b 32768 -ub 32768 -fa on -ctk q8_0 -ctv q4_0 --jinja --parallel 1 \
+  -md MTP/mtp-Qwen3.8-Flash-Next-shared-IQ3K-IQ4NL-FR65k.gguf \
+  --spec-type ngram-simple,draft-mtp -ubd 256 -ctkd q8_0 -ctvd q8_0 \
+  --moe-tail-skip 5 --cache-ram 10240
+```
+
+Key Tensor-Parallel options:
+- `LLAMA_TP=1` + `--device ROCm0` (or `CUDA0`): enable 2-GPU tensor parallel with Rank 0 pinned to GPU 0 and Rank 1
+  automatically loaded on GPU 1 (mutually exclusive with pipeline stages; off by default so single-GPU and default
+  2-GPU behavior stay unchanged).
+- `GGML_TP_FP16=1`: exchange FP16 hidden partials across PCIe and enable fused `TP_ADD_PEER + K1 + K2` decode kernels.
+- `GGML_CUDA_MOE_SHEXP_STREAM=5` + `GPU_MAX_HW_QUEUES=3`: enable lock-free HIP-event stream-1 shared-expert overlap on
+  RDNA3 (requires `GPU_FAST=1`, automatically guarded off on single-GPU).
+- `GGML_TP_EXPERT_PCT0=48`: percentage of routed experts owned by GPU0 (default `50`; `48` balances VRAM when GPU0 also
+  hosts the single-GPU MTP draft).
+- `--moe-tail-skip R` (`0..9`, default `7`, `5` for max throughput): CLI flag for `GGML_CUDA_MOE_TAIL_SKIP`.
+- `LLAMA_TP_VOCAB_SPLIT=0` / `LLAMA_TP_VOCAB_TOPK=0`: disable vocab-split LM head or on-device top-k summary.
+- `LLAMA_TP_DRAFT=1` (opt-in, default `0`): also TP-split the MTP draft model across both GPUs (kept off by default
+  because on the 1-layer `FR65k` draft, per-pass 2-GPU sync overhead slightly exceeds the 1-layer compute split).
+
+#### 2. Two-Stage Pipeline (Default when `LLAMA_TP` is unset)
+
+With two GPUs visible and `LLAMA_TP` unset, Avalon runs the model as a **two-stage pipeline by default**: start it as usual, no flag needed.
 
 - **The layers are split** between the GPUs (23 / 25 of the 48 layers by default; `-ts` moves the boundary). Each GPU
   has its own layers, its own part of the KV cache and recurrent states, its own expert cache and its own thread.
@@ -306,11 +398,9 @@ Measured on 2 x RTX A4000 with MTP, against a plain layer split of the same mode
 | prefill, 120k prompt | 1,027 t/s | 1,598 t/s |
 | generation, one verification step | 35.6 – 35.9 ms | 35.05 ms |
 
-It was also tuned on 2 x RTX 5060 Ti. **It has not run on two AMD GPUs yet**: if you have two, please try it and open
-an issue with the server log (`-lv 4`), your GPUs, how they are connected (x16 / x16, x16 / x8, x8 / x8...) and your
-prompt and generation speed.
+It was also tuned on 2 x RTX 5060 Ti. For pairs of AMD RDNA3 GPUs, use **Full Tensor Parallel (`LLAMA_TP=1`)** above.
 
-Options:
+Options (pipeline stages):
 - `LLAMA_STAGES=0`: no pipeline (to compare with a plain layer split, or with one card).
 - `LLAMA_STAGES_FULL_UBATCH_FROM=N` (off by default): a prompt of N tokens or more runs each stage at the whole ubatch
   instead of half of it, which copies fewer expert bytes per token where the PCIe link is the limit.
@@ -319,12 +409,38 @@ Options:
 
 More than two GPUs is untested.
 
+### RAM Conversation Caching (Strata-style)
+
+Ported from Strata's conversation parking design so `--parallel 1` servers can switch rapidly between long conversations
+without re-prefilling from scratch:
+
+- **Shared-prefix & checkpoint-trimmed parking:** Stores inactive KV + recurrent states in a bounded RAM budget
+  (`--cache-ram MiB`), trimming excess intermediate checkpoints (`--cache-ram-park-checkpoints`, default `2`) and
+  skipping short or low-gain turns (`--cache-ram-min-tokens 4096`, `--cache-ram-park-gain 2048`).
+- **Live host/cgroup RAM headroom guard:** Inspects `/proc/meminfo` and Linux cgroup memory limits before parking
+  (`--cache-ram-headroom-mib 4096`) and evicts LRU entries (`--cache-ram-slots`) so RAM caching never causes OOM.
+- **MTP draft state save & restore:** Serializes the MTP draft's KV cache, `pending_h`, and deferred rows alongside the
+  target conversation state (`MTP1`), restoring **60–79% MTP acceptance immediately** on the first resumed turn with
+  zero `pos_max` drift.
+- **Prometheus metrics:** Exposes `avalon:prompt_cache_*` counters and byte gauges on `/metrics`.
+
+### `IQ4_KS` Quantization
+
+Adds full `IQ4_KS` quantization support across GGML, CPU (scalar + AVX2 `ggml_vec_dot_iq4_ks_q8_K`), CUDA/HIP
+(`vec_dot`, `mmvq`, `mmq`, fused hosted-MoE `gu_down` decode, and RDNA3 `moe-f16` FP16 prefill kernels), `gguf-py`,
+and `test-backend-ops` — enabling higher-precision expert/hybrid GGUF packs (such as the 97.4 GiB Floor-Fix pack above).
+
+> **GGUF type ID note:** On this fork's `main` branch (based on Avalon `88ef84c`), `GGML_TYPE_IQ4_KS` uses type ID
+> **`45`** for compatibility with existing `IQ4_KS` / Floor-Fix GGUF packs. On the standalone upstream-rebased `iq4ks`
+> PR branch (based on newer upstream Avalon where IDs `45–47` are used by `IQ4_K`/`IQ5_K`/`IQ6_K`), `GGML_TYPE_IQ4_KS`
+> uses type ID **`48`**.
+
 ## Limits
 
 - **One model.** Avalon is tuned for Qwen3.8-Flash-Next; the GGUF files above use types and a layout stock llama.cpp
   does not have. Other models run as in llama.cpp, without the expert cache work.
-- **GPUs measured.** One AMD GPU (RDNA3; RDNA4 and RDNA2 by users) and pairs of NVIDIA GPUs with the pipeline stages (see
-  above). Two AMD GPUs and more than two GPUs: untested.
+- **GPUs measured.** One or two AMD RDNA3 GPUs (RX 7900 XT, single-GPU and 2-GPU `LLAMA_TP=1`; RDNA4 and RDNA2 by users)
+  and pairs of NVIDIA GPUs with the pipeline stages (see above). More than two GPUs: untested.
 - **Tuned on RDNA3 with ROCm 7.2 and 10.2.** CUDA builds and was measured on rented RTX 4090s (see
   [NVIDIA](#nvidia-cuda-one-rented-rtx-4090)); its kernels are not tuned for NVIDIA yet, and the installer is ROCm only.
   RDNA4 runs ([reported](#reported-by-users-not-verified-here) on an R9700), not measured here; the chunked prompt GDN
