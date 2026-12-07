@@ -1673,6 +1673,13 @@ private:
         model_aliases = params_base.model_alias;
         model_tags    = params_base.model_tags;
 
+        // the reservation asked for by the slots' sampler and the MTP draft's nextn outputs, made now: the first
+        // request paid it (207 ms at -ub 32768)
+        llama_reserve_pending(ctx_tgt);
+        if (ctx_dft) {
+            llama_reserve_pending(ctx_dft);
+        }
+
         // propagate new defaults back to caller
         params = params_base;
 
@@ -2692,10 +2699,23 @@ private:
     }
 
     // n_tokens_cur: the number of tokens added to the batch for the current slot
+    // data_tgt: the state, taken (a snapshot's)
     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max,
-            const std::vector<uint8_t> * data_tgt = nullptr) {
+            std::vector<uint8_t> * data_tgt = nullptr) {
         checkpoint_finish();   // the previous one's state, before the lists change
         const int id_task = slot.task->id;
+
+        // a checkpoint there is already made, the same state: the checkpoints kept cover tokens of this prompt (those
+        // that do not are erased when it comes). This task's snapshot at the end of a batch is the state before the next
+        // one (the batch stops at the last user message: the checkpoint there is due again before the next batch), and
+        // the checkpoint a request was restored from is due again before its first batch. It becomes this task's
+        for (auto & c : slot.prompt.checkpoints) {
+            if (c.n_tokens == slot.prompt.n_tokens() - n_tokens_cur && !c.data_tgt.empty()) {
+                SLT_TRC(slot, "context checkpoint at n_tokens = %" PRId64 " already made\n", c.n_tokens);
+                c.id_task = id_task;
+                return;
+            }
+        }
 
         // evict checkpoints within min-step of a previous checkpoint, unless they were
         // created by the current task
@@ -2753,7 +2773,7 @@ private:
 
         size_t n_captured = 0;
         if (data_tgt) {
-            cur.data_tgt = *data_tgt;
+            cur.data_tgt = std::move(*data_tgt);
         } else if ((n_captured = llama_state_seq_capture(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) > 0) {
             ckpt_pending = &cur;   // copied after the decode that follows (checkpoint_finish)
             ckpt_pending_size = n_captured;
@@ -4236,7 +4256,13 @@ private:
                     }
 
                     const auto & spans = slot.task->params.message_spans;
-                    const auto last_user_pos = spans.last_user_message_pos();
+                    // no break nor checkpoint at a user message that starts in the first ckpt_user_min tokens: what comes
+                    // before it (a template header, a short system prompt) is recomputed in a few ms within a large
+                    // ubatch, while the break makes a small ubatch of it, whose experts run mostly on the CPU (19k prompt,
+                    // a 42-token header: ~0.9 s of the first prompt, ~0.2 s of each next one, 5785 -> 5581 ms). The
+                    // checkpoint served a request that keeps that header and changes everything after it only
+                    constexpr int32_t ckpt_user_min = 512;
+                    const auto last_user_pos = spans.last_user_message_pos() >= ckpt_user_min ? spans.last_user_message_pos() : -1;
 
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
@@ -4260,11 +4286,15 @@ private:
                     // on an RTX 4090, 4490 t/s against ~6000 for 19k). It is placed instead on the last boundary of the
                     // prompt cut in equal ubatches (17396 + 17396): at most one ubatch before the end as before, and no
                     // ubatch more than the equal cut has. LLAMA_SERVER_CKPT_EQUAL=0: 4 + n_ubatch
+                    // the ubatch llama will cut this prompt in (ubatch_fit: less than n_ubatch when the cache cannot lend a
+                    // full one): cut at n_ubatch, a batch went in two ubatches, the second short (8 GiB of VRAM, a 250k
+                    // prompt at -ub 4096: 4033 tokens a batch, 2816 + 1217, 122 ubatches instead of 89)
+                    const int32_t n_ubatch_cut = (int32_t) llama_n_ubatch_fit(ctx_tgt, (uint32_t) std::max(0, slot.task->n_tokens() - slot.prompt.n_tokens()));
                     if (slot.n_ckpt_tail < 0) {
                         static const bool ckpt_equal = !getenv("LLAMA_SERVER_CKPT_EQUAL") || atoi(getenv("LLAMA_SERVER_CKPT_EQUAL")) != 0;
-                        const int32_t g   = std::min(n_batch, n_ubatch);
+                        const int32_t g   = std::min(n_batch, n_ubatch_cut);
                         int32_t       rem = slot.task->n_tokens() - 4 - slot.prompt.n_tokens();
-                        slot.n_ckpt_tail = n_ubatch;
+                        slot.n_ckpt_tail = n_ubatch_cut;
                         if (ckpt_equal && g > 0 && rem > g) {
                             for (int32_t k = (rem + g - 1) / g; k > 1; k--) {
                                 rem -= (rem + k - 1) / k;
@@ -4287,7 +4317,7 @@ private:
                                 stop = last_user_pos;
                             }
                         }
-                        const int32_t g = std::min(n_batch, n_ubatch);
+                        const int32_t g = std::min(n_batch, n_ubatch_cut);
                         const int32_t r = stop - pos;
                         if (r > g) {
                             const int32_t k = (r + g - 1) / g;
@@ -4338,7 +4368,7 @@ private:
 
                         // break at the last user message, or at user messages at least min step past the last checkpoint
                         // (with snapshots: a checkpoint there, created after the decode)
-                        if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
+                        if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens()) && slot.prompt.n_tokens() >= ckpt_user_min) {
                             const auto pos = slot.prompt.n_tokens();
                             const auto & checkpoints = slot.prompt.checkpoints;
                             const int64_t last_ckpt = use_snaps && !snaps_cur.empty() ? snaps_cur.back().n_tokens :
@@ -4662,12 +4692,21 @@ private:
                     continue;
                 }
                 for (const auto & sn : snap_reqs) {
-                    std::vector<uint8_t> data(llama_get_seq_snapshot(ctx_tgt, snap_slot, sn.pos, nullptr, 0));
-                    if (data.empty() || llama_get_seq_snapshot(ctx_tgt, snap_slot, sn.pos, data.data(), data.size()) != data.size()) {
+                    // the snapshot read into the checkpoint's buffer, the spare one when it is there (its pages made
+                    // ahead): a fresh vector and a second copy cost ~90 ms of page faults and copies at 112.6 MiB, its
+                    // free ~50 ms
+                    checkpoint_finish();
+                    std::vector<uint8_t> data;
+                    const size_t n = llama_get_seq_snapshot(ctx_tgt, snap_slot, sn.pos, nullptr, 0);
+                    if (n > 0) {
+                        ckpt_spare.resize(data, n);
+                    }
+                    if (n == 0 || llama_get_seq_snapshot(ctx_tgt, snap_slot, sn.pos, data.data(), n) != n) {
                         SLT_WRN(slot, "no state snapshot before pos %d: checkpoint skipped\n", sn.pos);
                         continue;
                     }
                     create_checkpoint(slot, slot.prompt.n_tokens() - sn.n_tokens, sn.pos_min, sn.pos - 1, &data);
+                    checkpoint_spare_refill(slot.id);
                 }
             }
             snap_reqs.clear();

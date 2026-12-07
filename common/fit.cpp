@@ -652,16 +652,12 @@ static void common_params_fit_impl(
             // the KV all go to the first one when they fit there (no activation crosses between GPUs but around the
             // hosted MoE blocks of the layers another GPU caches)
             const char * layer_device_env = getenv("GGML_MOE_CACHE_LAYER_DEVICE");
-            const char * expert_split_env = getenv("GGML_MOE_CACHE_EXPERT_SPLIT");
-            const bool single_dense_gpu = (layer_device_env && atoi(layer_device_env)) || (expert_split_env && atoi(expert_split_env));
-            if (nd > 1 && single_dense_gpu) {
+            if (nd > 1 && layer_device_env && atoi(layer_device_env)) {
                 int64_t dense = 0;
                 for (size_t id = 0; id < nd; id++) {
                     dense += int64_t(dmds_cpu_moe[id].mb.total());
                 }
-                const int64_t fit_margin = (expert_split_env && atoi(expert_split_env))
-                    ? std::min<int64_t>(margins[0], 512 * MiB) : margins[0];
-                if (dense + fit_margin <= dmds_cpu_moe[0].free) {
+                if (dense + margins[0] <= dmds_cpu_moe[0].free) {
                     for (size_t id = 0; id < nd; id++) {
                         tensor_split[id] = id == 0 ? 1.0f : 0.0f;
                     }

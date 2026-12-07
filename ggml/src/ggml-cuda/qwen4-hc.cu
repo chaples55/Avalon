@@ -166,8 +166,31 @@ static __device__ __forceinline__ void hc_unpack_q8_half16(const int4 w, const f
     out4[1] = make_uint4(c.x, c.y, e.x, e.y);
 }
 
+static __device__ __forceinline__ void hc_unpack_q8_half16_wn(const int4 w, const float d,
+        const float * __restrict__ wn, const float gain, uint4 * out4) {
+    auto pack2 = [&](int word, const float * wnp) -> uint2 {
+        const half2 h0 = __floats2half2_rn(
+            d * (float) (int8_t) (word      ) * (wnp[0] * gain),
+            d * (float) (int8_t) (word >>  8) * (wnp[1] * gain));
+        const half2 h1 = __floats2half2_rn(
+            d * (float) (int8_t) (word >> 16) * (wnp[2] * gain),
+            d * (float) (int8_t) (word >> 24) * (wnp[3] * gain));
+        uint2 u;
+        memcpy(&u.x, &h0, 4);
+        memcpy(&u.y, &h1, 4);
+        return u;
+    };
+    const uint2 a = pack2(w.x, wn +  0);
+    const uint2 b = pack2(w.y, wn +  4);
+    const uint2 c = pack2(w.z, wn +  8);
+    const uint2 e = pack2(w.w, wn + 12);
+    out4[0] = make_uint4(a.x, a.y, b.x, b.y);
+    out4[1] = make_uint4(c.x, c.y, e.x, e.y);
+}
+
+template <bool WN>
 static __global__ void k_hc_dequant_k2_f16(const char * __restrict__ src, int nrows_total, int nb,
-        int64_t r0, int64_t n_rows, half * __restrict__ out) {
+        int64_t r0, int64_t n_rows, half * __restrict__ out, const float * __restrict__ wn, float wn_gain) {
     const int4 * qs = (const int4 *) src;
     const half * ds = (const half *) (src + (size_t) nrows_total * nb * QK8_0);
     const int64_t total = n_rows * nb;
@@ -179,13 +202,19 @@ static __global__ void k_hc_dequant_k2_f16(const char * __restrict__ src, int nr
         const int4    w0   = qs[gidx * 2 + 0];
         const int4    w1   = qs[gidx * 2 + 1];
         uint4 * o = (uint4 *) (out + i * QK8_0);
-        hc_unpack_q8_half16(w0, d, o + 0);
-        hc_unpack_q8_half16(w1, d, o + 2);
+        if constexpr (WN) {
+            hc_unpack_q8_half16_wn(w0, d, wn + ib * QK8_0 +  0, wn_gain, o + 0);
+            hc_unpack_q8_half16_wn(w1, d, wn + ib * QK8_0 + 16, wn_gain, o + 2);
+        } else {
+            hc_unpack_q8_half16(w0, d, o + 0);
+            hc_unpack_q8_half16(w1, d, o + 2);
+        }
     }
 }
 
+template <bool WN>
 static __global__ void k_hc_dequant_k3_f16(const char * __restrict__ src, int n_embd, int hc, int nb,
-        int64_t r0, int64_t n_rows, half * __restrict__ out) {
+        int64_t r0, int64_t n_rows, half * __restrict__ out, const float * __restrict__ wn, float wn_gain) {
     const int4 * qs = (const int4 *) src;
     const half * ds = (const half *) (src + (size_t) n_embd * hc * nb * QK8_0);
     const int64_t total = n_rows * nb;
@@ -202,20 +231,34 @@ static __global__ void k_hc_dequant_k3_f16(const char * __restrict__ src, int n_
         const int4    w0    = qs[blk * 64 + 0  + lane];
         const int4    w1    = qs[blk * 64 + 32 + lane];
         uint4 * o = (uint4 *) (out + i * QK8_0);
-        hc_unpack_q8_half16(w0, d, o + 0);
-        hc_unpack_q8_half16(w1, d, o + 2);
+        if constexpr (WN) {
+            hc_unpack_q8_half16_wn(w0, d, wn + ib * QK8_0 +  0, wn_gain, o + 0);
+            hc_unpack_q8_half16_wn(w1, d, wn + ib * QK8_0 + 16, wn_gain, o + 2);
+        } else {
+            hc_unpack_q8_half16(w0, d, o + 0);
+            hc_unpack_q8_half16(w1, d, o + 2);
+        }
     }
 }
 
 void ggml_cuda_hc_dequant_rows_f16(const void * data, const ggml_cuda_hc_repack_info & ri,
-        int64_t r0, int64_t n_rows, void * out_f16, cudaStream_t stream) {
+        int64_t r0, int64_t n_rows, void * out_f16, cudaStream_t stream,
+        const float * wn, float wn_gain) {
     const int nb = ri.ne0 / QK8_0;
     const int64_t total = n_rows * nb;
     const unsigned grid = (unsigned) std::min<int64_t>((total + 255) / 256, 8192);
     if (ri.kind == GGML_CUDA_HC_REPACK_K2) {
-        k_hc_dequant_k2_f16<<<grid, 256, 0, stream>>>((const char *) data, ri.ne1, nb, r0, n_rows, (half *) out_f16);
+        if (wn) {
+            k_hc_dequant_k2_f16<true><<<grid, 256, 0, stream>>>((const char *) data, ri.ne1, nb, r0, n_rows, (half *) out_f16, wn, wn_gain);
+        } else {
+            k_hc_dequant_k2_f16<false><<<grid, 256, 0, stream>>>((const char *) data, ri.ne1, nb, r0, n_rows, (half *) out_f16, nullptr, 1.0f);
+        }
     } else if (ri.kind == GGML_CUDA_HC_REPACK_K3) {
-        k_hc_dequant_k3_f16<<<grid, 256, 0, stream>>>((const char *) data, ri.n_embd, ri.hc, nb, r0, n_rows, (half *) out_f16);
+        if (wn) {
+            k_hc_dequant_k3_f16<true><<<grid, 256, 0, stream>>>((const char *) data, ri.n_embd, ri.hc, nb, r0, n_rows, (half *) out_f16, wn, wn_gain);
+        } else {
+            k_hc_dequant_k3_f16<false><<<grid, 256, 0, stream>>>((const char *) data, ri.n_embd, ri.hc, nb, r0, n_rows, (half *) out_f16, nullptr, 1.0f);
+        }
     } else {
         GGML_ABORT("invalid hc repack kind");
     }
@@ -271,7 +314,7 @@ static bool qwen4_hc_ensure_repack_k2(ggml_backend_cuda_context & ctx, const ggm
         tbl.count.store((int) tbl.map.size(), std::memory_order_release);
     }
     if (tbl.logged_k2.exchange(1, std::memory_order_relaxed) == 0) {
-        fprintf(stderr, "[qwen4-hc] dev %d: enabled F2.2 in-place K2 coalesced Q8_0 repack (%dx%d)\n", ctx.device, ne0, ne1);
+        fprintf(stderr, "[qwen4-hc] dev %d: enabled in-place K2 coalesced Q8_0 repack (%dx%d)\n", ctx.device, ne0, ne1);
     }
     return true;
 }
@@ -310,7 +353,7 @@ static bool qwen4_hc_ensure_repack_k3(ggml_backend_cuda_context & ctx, const ggm
         tbl.count.store((int) tbl.map.size(), std::memory_order_release);
     }
     if (tbl.logged_k3.exchange(1, std::memory_order_relaxed) == 0) {
-        fprintf(stderr, "[qwen4-hc] dev %d: enabled F2.2 in-place K3 coalesced Q8_0 repack (%dx%d, n_embd=%d, hc=%d)\n",
+        fprintf(stderr, "[qwen4-hc] dev %d: enabled in-place K3 coalesced Q8_0 repack (%dx%d, n_embd=%d, hc=%d)\n",
                 ctx.device, ne0, ne1, n_embd, hc);
     }
     return true;

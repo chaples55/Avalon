@@ -57,6 +57,7 @@ struct ggml_cuda_hc_repack_info {
 
 bool ggml_cuda_hc_repack_lookup(int device, const void * ptr, ggml_cuda_hc_repack_info * out);
 void ggml_cuda_hc_dequant_rows_f16(const void * data, const ggml_cuda_hc_repack_info & ri,
-        int64_t r0, int64_t n_rows, void * out_f16, cudaStream_t stream);
+        int64_t r0, int64_t n_rows, void * out_f16, cudaStream_t stream,
+        const float * wn = nullptr, float wn_gain = 1.0f);
 void ggml_cuda_qwen4_hc_prepare_repack(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph);
 void ggml_cuda_qwen4_hc_repack_release(int device, const void * base, size_t size);

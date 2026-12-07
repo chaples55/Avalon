@@ -15,6 +15,10 @@
 #include <regex>
 #include <unordered_set>
 
+#if defined(__linux__)
+#include <fcntl.h>
+#endif
+
 static const size_t kiB = 1024;
 static const size_t MiB = 1024*kiB;
 static const size_t GiB = 1024*MiB;
@@ -769,6 +773,65 @@ llama_model_loader::llama_model_loader(
         }
     }
 
+    // qwen4exp GGUFs of upstream's converter merge some tensors (rows of the first part, then of the second): each part
+    // becomes a tensor of its own, a range of the merged tensor's rows in the file (no copy)
+    if (metadata && llm_kv.arch == LLM_ARCH_QWEN4EXP) {
+        uint32_t hc = 0, inner = 0;
+        get_key(LLM_KV_HYPER_CONNECTION_COUNT, hc, false);
+        get_key(LLM_KV_SSM_INNER_SIZE, inner, false);
+        struct merged_split { const char * merged, * first, * second; int64_t second_rows; };   // second_rows 0: half
+        const merged_split splits[] = {
+            { "hc_attn_down_inject.weight", "hc_attn_down.weight", "hc_attn_inject.weight", (int64_t) hc    },
+            { "hc_ffn_down_inject.weight",  "hc_ffn_down.weight",  "hc_ffn_inject.weight",  (int64_t) hc    },
+            { "attn_qkv_gate.weight",       "attn_qkv.weight",     "attn_gate.weight",      (int64_t) inner },
+            { "ssm_beta_alpha.weight",      "ssm_beta.weight",     "ssm_alpha.weight",      0               },
+        };
+        std::vector<std::pair<std::string, const merged_split *>> found;
+        for (const auto & it : weights_map) {
+            int layer = -1;
+            char tail[64] = {};
+            if (sscanf(it.first.c_str(), "blk.%d.%63s", &layer, tail) != 2) {
+                continue;
+            }
+            for (const merged_split & s : splits) {
+                if (strcmp(tail, s.merged) == 0) {
+                    found.push_back({ it.first, &s });
+                }
+            }
+        }
+        if (!found.empty()) {
+            ggml_init_params params = { 2 * found.size() * ggml_tensor_overhead(), nullptr, true };
+            ggml_context * ctx = ggml_init(params);
+            contexts.emplace_back(ctx);
+            for (const auto & f : found) {
+                const llama_tensor_weight w = weights_map.at(f.first);
+                const ggml_tensor * m = w.tensor;
+                const int64_t n_second = f.second->second_rows > 0 ? f.second->second_rows : m->ne[1] / 2;
+                if (ggml_n_dims(m) != 2 || n_second <= 0 || n_second >= m->ne[1] ||
+                        (f.second->second_rows == 0 && m->ne[1] % 2 != 0)) {
+                    throw std::runtime_error(format("merged tensor '%s' of shape %s cannot be split", f.first.c_str(),
+                        llama_format_tensor_shape(m).c_str()));
+                }
+                const int layer = atoi(f.first.c_str() + 4);
+                const int64_t rows[2] = { m->ne[1] - n_second, n_second };
+                const char * names[2] = { f.second->first, f.second->second };
+                size_t offs = w.offs;
+                for (int p = 0; p < 2; p++) {
+                    ggml_tensor * t = ggml_new_tensor_2d(ctx, m->type, m->ne[0], rows[p]);
+                    const std::string tname = format("blk.%d.%s", layer, names[p]);
+                    ggml_set_name(t, tname.c_str());
+                    if (weights_map.count(tname)) {
+                        throw std::runtime_error(format("merged tensor '%s': '%s' is also in the file", f.first.c_str(), tname.c_str()));
+                    }
+                    weights_map.emplace(tname, llama_tensor_weight(files.at(w.idx).get(), w.idx, offs, t));
+                    offs += ggml_nbytes(t);
+                }
+                weights_map.erase(f.first);
+            }
+            LLAMA_LOG_INFO("%s: %zu merged tensors split in two\n", __func__, found.size());
+        }
+    }
+
     n_kv      = gguf_get_n_kv(metadata);
     n_tensors = weights_map.size();
 
@@ -1437,6 +1500,16 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         return nullptr;
     }
 
+    // a packed view must land in the same buffer type as its sibling views: put in a CPU device buffer type
+    // (repack) its span is allocated outside the mapping, and that mapping range gets cut out of the ranges
+    // the sibling host views are allocated in
+    if (packed_view && use_mmap && !ggml_backend_buft_is_host(buft)) {
+        ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        if (cpu_dev && ggml_backend_buft_get_device(buft) == cpu_dev) {
+            buft = ggml_backend_dev_buffer_type(cpu_dev);
+        }
+    }
+
     // an F32 tensor whose values are all BF16 values (a model converted from BF16): the same values in half the
     // bytes, for a device buffer (a CPU product would convert its activations to BF16); read once here to check
     if ((flags & TENSOR_BF16_IF_EXACT) && cur->type == GGML_TYPE_F32 && !(flags & TENSOR_ALLOW_RESHAPE) && !is_lazy &&
@@ -1900,6 +1973,7 @@ bool llama_model_loader::load_all_data(
                 mmap_used.second = std::max(mmap_used.second, weight->offs + n_size);
             } else {
                 ggml_backend_tensor_set(cur, data, 0, n_size);
+                mmaps_copied.push_back({ (size_t) weight->idx, weight->offs, n_size });
             }
         } else {
             const auto & file = files.at(weight->idx);
@@ -2031,6 +2105,29 @@ bool llama_model_loader::load_all_data(
                     mapping->unmap_fragment(mmap_used.second, mapping->size());
                 }
             }
+            // the tensors copied out of the mapping (sent to a device, or into a buffer of their own) no longer need their
+            // file's pages: out of the mapping where it still covers them, then out of the page cache. Without it they stayed
+            // cached for good (4 Dec., IQ3_KS hybrid: 3.9 GiB of dense and output pages; MemFree at kswapd's watermarks, ~0.5
+            // GiB, and its reclaims took the PLE table's rows the next prompt reads again; dropped: ~4.3 GiB free, no
+            // reclaim over 18 prompts). LLAMA_LOAD_KEEP_CACHE=1 keeps them (comparison)
+#if defined(__linux__)
+            static const bool keep = getenv("LLAMA_LOAD_KEEP_CACHE") && atoi(getenv("LLAMA_LOAD_KEEP_CACHE")) != 0;
+            if (!keep && !mmaps_copied.empty()) {
+                size_t dropped = 0;
+                for (const auto & r : mmaps_copied) {
+                    const auto & mmap_used = mmaps_used.at(r[0]);
+                    if (r[1] < mmap_used.second && r[1] + r[2] > mmap_used.first) {
+                        mappings.at(r[0])->unmap_fragment(r[1], r[1] + r[2]);   // whole pages only, inward
+                    }
+                    if (posix_fadvise(files.at(r[0])->file_id(), (off_t) r[1], (off_t) r[2], POSIX_FADV_DONTNEED) == 0) {
+                        dropped += r[2];
+                    }
+                }
+                LLAMA_LOG_INFO("%s: %.0f MiB of copied tensors dropped from the mapping and the page cache\n", __func__,
+                    dropped / 1048576.0);
+                mmaps_copied.clear();
+            }
+#endif
         }
         if (progress_callback) {
             // Even though the model is done loading, we still honor

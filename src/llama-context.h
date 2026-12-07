@@ -297,6 +297,7 @@ public:
     ggml_status graph_compute(ggml_cgraph * gf, bool batched);
 
     // reserve a graph with a dummy ubatch of the specified size
+    bool reserve_live = false; // graph_reserve's sizes: the peaks of live bytes (the line of ubatch_fit)
     ggml_cgraph * graph_reserve(
         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr);
 
@@ -408,7 +409,18 @@ private:
     // worst-case graph at the first reservation whose buffers are borrowed (ubatch_fit); 0: not known
     double   ub_cb_fixed     = 0.0;
     double   ub_cb_per_token = 0.0;
+    // the same line with the indexer's slices halved (cparams.li_slice_mib 256), or 0 when it is not smaller
+    double   ub_cb_fixed_half     = 0.0;
+    double   ub_cb_per_token_half = 0.0;
     uint32_t ub_fit_last     = 0;
+    bool     ub_fit_li_half  = false;
+    // the line deferred (sched_reserve): the device compute buffer allocated for a full ubatch at the first reservation,
+    // and the shape to measure the line at (ub_line_measure) when ubatch_fit first finds the cache short; 0: none to measure
+    size_t   ub_cb_full_bytes = 0;
+    uint32_t ub_line_tokens   = 0;
+    uint32_t ub_line_seqs     = 0;
+    bool   ub_line_measure(const llama_memory_context_i * mctx, uint32_t n_tokens, uint32_t n_seqs);
+    double ub_fit_need(double bytes) const;
     // the stage buffers each kept graph was built with (process_ubatch reuses a graph for the same ones only)
     std::map<const void *, std::pair<const ggml_tensor *, const ggml_tensor *>> stage_graph_bufs;
     ggml_tensor * stage_out[2] = { nullptr, nullptr };
@@ -615,6 +627,7 @@ private:
     llama_seq_id snap_seq = -1;
     llama_state_seq_flags snap_flags = 0;
     std::vector<seq_snapshot> snaps;
+    std::vector<ggml_backend_buffer_ptr> snap_bufs; // the pinned buffers of the snapshots not requested now
 
     ggml_backend_buffer_ptr capture_buf;   // llama_state_seq_capture: pinned, kept from a capture to the next
     size_t capture_size = 0;

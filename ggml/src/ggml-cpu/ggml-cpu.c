@@ -366,6 +366,21 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
         .vec_dot_type             = GGML_TYPE_Q8_K,
         .nrows                    = 1,
     },
+    [GGML_TYPE_IQ4_K] = {
+        .vec_dot                  = ggml_vec_dot_iq4_k_q8_K,
+        .vec_dot_type             = GGML_TYPE_Q8_K,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_IQ5_K] = {
+        .vec_dot                  = ggml_vec_dot_iq5_k_q8_K,
+        .vec_dot_type             = GGML_TYPE_Q8_K,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_IQ6_K] = {
+        .vec_dot                  = ggml_vec_dot_iq6_k_q8_K,
+        .vec_dot_type             = GGML_TYPE_Q8_K,
+        .nrows                    = 1,
+    },
     [GGML_TYPE_IQ3_KS] = {
         .vec_dot                  = ggml_vec_dot_iq3_ks_q8_K,
         .vec_dot_type             = GGML_TYPE_Q8_K,
@@ -3304,6 +3319,10 @@ struct ggml_cplan ggml_graph_plan(
                         // temp buffer for dequantizing lightning indexer keys
                         const int64_t ne10 = node->src[1]->ne[0];
                         cur += sizeof(float)*ne10*n_tasks;
+                        // the fused top-k: a token's keys
+                        if (ggml_get_op_params_i32(node, GGML_LIGHTNING_INDEXER_TOPK_PARAM) > 0) {
+                            cur += sizeof(uint64_t)*node->src[1]->ne[2]*n_tasks + CACHE_LINE_SIZE*n_tasks;
+                        }
                     } break;
                 default:
                     break;
@@ -4606,7 +4625,8 @@ int ggml_cpu_has_sme2(void) {
 #endif
 }
 
-// The experts of the MoE block hosted by the GPU, IQ2_S / IQ3_K gate and up, IQ4_NL down, without a graph: an expert
+// The experts of the MoE block hosted by the GPU (gate and up: IQ2_S, IQ3_K, IQ3_KS, IQ3_XXS, IQ3_S, IQ4_XS, IQ4_K,
+// IQ5_K, IQ6_K; down: IQ4_NL, Q2_0, IQ4_K, IQ5_K, IQ6_K), without a graph: an expert
 // with several rows (tokens of an MTP verification) has each weight block decoded once for all of them
 // (ggml_vec_dot_*_multi). The activations are quantized as the GPU's q8_1 (quantize_row_q8_0_gpu: blocks of 32),
 // not q8_K: the CPU and the GPU start from the same bytes (their results differ by 4e-4 instead of 1.5e-2) and the
@@ -4687,6 +4707,9 @@ static bool ggml_cpu_moe_experts_multi(const struct ggml_tensor * gate_w, const 
         case GGML_TYPE_IQ3_XXS: multi_k = ggml_vec_dot_iq3_xxs_q8_0_multi; break;
         case GGML_TYPE_IQ3_S:   multi_k = ggml_vec_dot_iq3_s_q8_0_multi;   break;
         case GGML_TYPE_IQ4_XS:  multi_k = ggml_vec_dot_iq4_xs_q8_0_multi;  break;
+        case GGML_TYPE_IQ4_K:   multi_k = ggml_vec_dot_iq4_k_q8_0_multi;   break;
+        case GGML_TYPE_IQ5_K:   multi_k = ggml_vec_dot_iq5_k_q8_0_multi;   break;
+        case GGML_TYPE_IQ6_K:   multi_k = ggml_vec_dot_iq6_k_q8_0_multi;   break;
         default: break;
     }
     // IQ2_S, IQ3_KS: the activation block scales as floats and their scaled sums, computed once per call (both kernels
@@ -4694,8 +4717,16 @@ static bool ggml_cpu_moe_experts_multi(const struct ggml_tensor * gate_w, const 
     void (*multi_kf)(int, float *, const void *, const void * const *, const float * const *, const float * const *, int) =
         tk == GGML_TYPE_IQ2_S ? ggml_vec_dot_iq2_s_q8_0_multi_f : tk == GGML_TYPE_IQ3_KS ? ggml_vec_dot_iq3_ks_q8_0_multi_f : NULL;
     const enum ggml_type td = down_w->type;
-    void (*multi_d)(int, float *, const void *, const void * const *, int) =
-        td == GGML_TYPE_IQ4_NL ? ggml_vec_dot_iq4_nl_q8_0_multi : td == GGML_TYPE_Q2_0 ? ggml_vec_dot_q2_0_q8_0_multi : NULL;
+    // down: n_ff a multiple of the type's block (32 for IQ4_NL, 64 for Q2_0, 256 for IQ4_K, IQ5_K, IQ6_K)
+    void (*multi_d)(int, float *, const void *, const void * const *, int) = NULL;
+    switch (td) {
+        case GGML_TYPE_IQ4_NL: multi_d = ggml_vec_dot_iq4_nl_q8_0_multi; break;
+        case GGML_TYPE_Q2_0:   multi_d = ggml_vec_dot_q2_0_q8_0_multi;   break;
+        case GGML_TYPE_IQ4_K:  multi_d = ggml_vec_dot_iq4_k_q8_0_multi;  break;
+        case GGML_TYPE_IQ5_K:  multi_d = ggml_vec_dot_iq5_k_q8_0_multi;  break;
+        case GGML_TYPE_IQ6_K:  multi_d = ggml_vec_dot_iq6_k_q8_0_multi;  break;
+        default: break;
+    }
     if ((!multi_k && !multi_kf) || !multi_d || up_w->type != tk ||
         n_embd % QK_K != 0 || n_ff % ggml_blck_size(td) != 0 || down_w->ne[0] != n_ff || down_w->ne[1] != n_embd || n <= 0 || n > 256) {
         return false;
@@ -4919,6 +4950,19 @@ static void ggml_cpu_moe_team_passive(void) {
 #endif
 }
 
+// ggml_moe_cache.cpu_team_spin: see ggml-backend-moe-cache.h
+static void ggml_cpu_moe_team_spin(bool spin) {
+#if defined(GGML_USE_OPENMP) && defined(KMP_VERSION_MAJOR)
+    static int dflt = -1;
+    if (dflt < 0) {
+        dflt = kmp_get_blocktime();
+    }
+    kmp_set_blocktime(spin ? dflt : 0);
+#else
+    GGML_UNUSED(spin);
+#endif
+}
+
 // Whole experts of one token on the CPU for the MoE block the GPU hosts (ggml_moe_cache.cpu_experts):
 // a small graph gate / up / swiglu / down over the given experts only, on the model's weight
 // tensors, computed by this thread and n_threads - 1 others. The thread that calls it has no MoE
@@ -5133,6 +5177,7 @@ void ggml_cpu_init(void) {
 
         ggml_moe_cache.cpu_experts = ggml_cpu_moe_experts;
         ggml_moe_cache.cpu_team_passive = ggml_cpu_moe_team_passive;
+        ggml_moe_cache.cpu_team_spin = ggml_cpu_moe_team_spin;
 
         is_first_call = false;
     }

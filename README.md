@@ -15,8 +15,12 @@
 **16 GB of RAM is enough:** the 89 GiB model runs at ~49 tokens/s with 16 GB and ~88 with 32 GB, thanks to Avalon's own
 RAM cache of experts ([below](#the-ram-cache-of-experts)).
 
-Avalon is a fork of [llama.cpp](https://github.com/ggml-org/llama.cpp) built for one model,
-[Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) (512 experts, 10 active, 48 layers), on one
+**Qwen4-35B-A3B: up to 151 tokens/s and 6,258 t/s prefill on the same RX 7900 XT, 120 t/s and 4,031 t/s on a 12 GB
+RTX 4070, up to 250k of context, with a hybrid 5-bit quant closer to BF16 than UD-Q4_K_XL** ([below](#qwen4-35b-a3b)).
+
+Avalon is a fork of [llama.cpp](https://github.com/ggml-org/llama.cpp) built first for
+[Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) (512 experts, 10 active, 48 layers), now also for
+Qwen4-35B-A3B, on one
 consumer GPU with the experts in system RAM. It is not tuned on a flagship machine: every number below comes from a
 desktop most people would call old.
 
@@ -61,8 +65,9 @@ answers, the other rows: median of 2 runs (Nov 1, ROCm 7.2.4):
 | 256k context, 131k filled | 60.5 t/s | 88.0 t/s | 1,693 / 1,521 t/s |
 | 256k context, 250k filled | 57.3 t/s | 81.1 t/s | 1,491 / 1,342 t/s |
 
-Missed experts that every token of a verification routes only at rank 7 or lower are skipped, as Strata does (on by
-default; `GGML_CUDA_MOE_TAIL_SKIP=0` turns it off). Without it: 62.8 / 90.7 t/s on a short prompt, 51.2 / 71.0 t/s at
+Missed experts that every token of a verification routes only at rank 7 or lower are skipped, as Strata does on CUDA
+and RDNA4 (its route tail skip is off by default on RDNA3). On by default for Qwen3.8, off for Qwen4-35B-A3B;
+`GGML_CUDA_MOE_TAIL_SKIP=0` turns it off, `=7` on. Without it: 62.8 / 90.7 t/s on a short prompt, 51.2 / 71.0 t/s at
 250k filled, prefill within 3%. GSM8K is the same with and without (see [Quality](#quality)).
 
 The full 256k context fits with the MTP draft model, the KV cache in q8_0 / q4_0 and the expert cache, under 19.7 GiB
@@ -236,10 +241,20 @@ curl -fsSL https://raw.githubusercontent.com/freriadoc/Avalon/main/install.sh | 
 
 The installer checks the machine (Linux, AVX2, ROCm 10.x or 7.x, an RDNA3 GPU, or RDNA4: reported working on a Radeon AI PRO
 R9700, not measured here; 16 GB of RAM or more, ~98 GiB of disk), builds
-`llama-server` for the detected GPU, downloads the model and its MTP head (~89 GiB, resumable), verifies every file
-against its SHA-256 on Hugging Face and installs an `avalon-server` launcher in `~/.local/bin` with the command of
-[Run](#run). Settings (environment): `AVALON_DIR`, `MODEL_DIR`, `BIN_DIR`, `AMDGPU_TARGETS`, `SKIP_MODEL=1` (build
-only), `FORCE=1`; see the top of `install.sh`. Then:
+`llama-server` for the detected GPU, asks which model to install, downloads it with its MTP head (resumable), verifies
+every file against its SHA-256 on Hugging Face and installs an `avalon-server` launcher in `~/.local/bin` with the
+command of [Run](#run). Two models: **Qwen3.8-Flash-Next** (~89 GiB, the reference) and
+**[Qwen4-35B-A3B](#qwen4-35b-a3b)** (~39 GiB, with ggml-org's MTP head, measured with 64 GB of RAM). Each gets its own
+launcher, `avalon-server-qwen3.8` and `avalon-server-qwen4`; `avalon-server` starts the one installed last. Settings
+(environment): `AVALON_MODEL=qwen3.8` or `qwen4` (no question asked), `AVALON_DIR`, `MODEL_DIR`, `BIN_DIR`,
+`AMDGPU_TARGETS`, `SKIP_MODEL=1` (build only), `FORCE=1`, `AVALON_TUNE=1` (below); see the top of `install.sh`.
+
+Kernel memory settings: the experts fill most of the RAM and are registered with the GPU driver; when the kernel
+compacts memory it moves their pages and the driver stops the GPU until it has remapped them (steps of 0.5 - 2.5 s).
+The installer checks three settings and prints them when they are missing; `AVALON_TUNE=1` writes them once to
+`/etc/sysctl.d/99-avalon-mem.conf` (sudo): `vm.compaction_proactiveness = 0`, `vm.watermark_boost_factor = 0`,
+`vm.watermark_scale_factor = 30`. The launcher also runs the server in a systemd scope that never swaps (no root
+needed). Measured here with both: no GPU stall over 10 servers at 64, 32 and 16 GB. Then:
 
 ```bash
 avalon-server          # OpenAI-compatible API on http://127.0.0.1:8080; extra arguments go to llama-server
@@ -430,15 +445,71 @@ Adds full `IQ4_KS` quantization support across GGML, CPU (scalar + AVX2 `ggml_ve
 (`vec_dot`, `mmvq`, `mmq`, fused hosted-MoE `gu_down` decode, and RDNA3 `moe-f16` FP16 prefill kernels), `gguf-py`,
 and `test-backend-ops` — enabling higher-precision expert/hybrid GGUF packs (such as the 97.4 GiB Floor-Fix pack above).
 
-> **GGUF type ID note:** On this fork's `main` branch (based on Avalon `88ef84c`), `GGML_TYPE_IQ4_KS` uses type ID
-> **`45`** for compatibility with existing `IQ4_KS` / Floor-Fix GGUF packs. On the standalone upstream-rebased `iq4ks`
-> PR branch (based on newer upstream Avalon where IDs `45–47` are used by `IQ4_K`/`IQ5_K`/`IQ6_K`), `GGML_TYPE_IQ4_KS`
-> uses type ID **`48`**.
+> **GGUF type ID note:** `GGML_TYPE_IQ4_KS` uses type ID **`48`** on every branch of this fork, since upstream Avalon
+> gave IDs `45`–`47` to `IQ4_K` / `IQ5_K` / `IQ6_K`. Packs this fork's `main` wrote before Dec 7, 2026 (type ID `45`,
+> such as the Floor-Fix pack) now read as `IQ4_K`: requantize them, or rewrite their `IQ4_KS` tensors' type from 45 to 48.
+
+## Qwen4-35B-A3B
+
+Qwen4-35B-A3B (256 experts, 40 layers) came out on Dec 4, 2026, and three users had it running on Avalon the
+same day, each on their own card: [ParadiceNZ](https://github.com/ParadiceNZ) (RX 7800 XT, Windows),
+[bilboquet](https://github.com/bilboquet) (RX 6800 XT) and [Mariomarquezt](https://github.com/Mariomarquezt)
+(RX 7900 XTX); they compared their ports and picked the best parts of each in
+[#93](https://github.com/freriadoc/Avalon/issues/93). Five of ParadiceNZ's fixes are merged (#94 – #98): the QSA
+attention for a GQA ratio of 8 (Qwen4's ran on the CPU), the hosted MoE wait, no shared-expert fusion for experts in
+host memory, the exit after a draft model that failed to load, and a card left without cache memory. `main` now loads
+the stock GGUFs with their [#100](https://github.com/freriadoc/Avalon/pull/100) (ParadiceNZ's split of the merged
+tensors at load, bilboquet's `qwen4` pre-tokenizer) and has three more expert types from
+ik_llama.cpp (IQ4_K, IQ5_K, IQ6_K) with FP16 prompt kernels at Qwen4's shape. Our own quantization (experts IQ4_K /
+IQ5_K, IQ5_K / IQ6_K on the edge layers) is closer to BF16 than Strata's Balanced package on Strata's own test (top-1
+92.39 % against 91.71 %, KL 0.062 against 0.068, table below):
+[freriadoc/Qwen4-35B-A3B-Avalon-GGUF](https://huggingface.co/freriadoc/Qwen4-35B-A3B-Avalon-GGUF), installed by
+`AVALON_MODEL=qwen4` (or the installer's question). Thank you, ParadiceNZ, bilboquet and Mariomarquezt.
+
+**Quality.** Our GGUF is a hybrid 5-bit mix (5.09 bits per expert weight): gate / up IQ4_K + down IQ5_K in layers
+4 – 33, gate / up IQ5_K + down IQ6_K in the first 4 and last 6 layers; attention, SSM and the shared expert in Q8_0
+(some tensors BF16), the per-layer embedding table in Q5_1. Against the BF16 model on Strata's `quant_quality` set
+(5 × 1,000 tokens: code, docs, English, multilingual, agent):
+
+| quant | bits / expert weight | top-1 agreement | mean KL | KL p99 |
+|---|---|---|---|---|
+| **Avalon hybrid 5-bit** | 5.09 | **92.39 %** | **0.0621** | **1.03** |
+| Strata Balanced | 4.85 | 91.71 % | 0.0676 | 1.15 |
+| Unsloth UD-Q4_K_XL | 5.32 | 91.27 % | 0.0723 | 1.31 |
+| ggml-org Q4_K | 4.50 | 90.67 % | 0.0917 | 1.57 |
+
+**Speed**, ggml-org's MTP head (Q8_0) with `--spec-draft-n-max 2` (Qwen4's head drafts 2 tokens best), greedy, 512
+tokens after the prompt, no prompt cache, medians of 3 runs, one server per run:
+
+| machine | | short chat | 19k | 32k | 65k | 131k | 250k |
+|---|---|---|---|---|---|---|---|
+| **RX 7900 XT 20 GB**, Ryzen 7 3800XT, DDR4-3200, PCIe 3.0, ROCm 10.2, `-ub 32768` (Dec 7) | generation | 136.9 t/s | 149.7 t/s | 149.2 t/s | — | 135.4 t/s | 127.7 t/s |
+| | prefill | — | 6,227 t/s | 6,183 t/s | — | 6,028 t/s | 5,820 t/s |
+| **RTX 4070 12 GB** (rented), EPYC 7F52, PCIe 4.0, CUDA 12.8, `-ub 16384` (Dec 7) | generation | 109.6 t/s | 119.8 t/s | 118.3 t/s | 112.2 t/s | 108.1 t/s | 94.5 t/s |
+| | prefill | — | 3,947 t/s | 4,031 t/s | 3,923 t/s | 3,753 t/s | 3,489 t/s |
+
+Best single values: 151.4 t/s generation and 6,258 t/s prefill on the 7900 XT; 120.4 t/s and 4,031 t/s on the 4070
+(peak VRAM 11.0 GiB, 262k context). On the 12 GB card, `-ub 32768` does not load yet (the load-time reservation
+takes the full ubatch's compute buffer): use `-ub 16384`.
+
+Same RTX 4070, against [Strata](https://github.com/Niko1221/Strata) 0.2.28 from its main branch at `209be8e` (strata-q4-lite engine 0.1.75.1) with its Balanced package (its MTP
+draft on with 2 tokens, same prompts, one run; Strata has no `ignore_eos`, so a few of its answers stop before 512
+tokens):
+
+| | short chat | 19k | 32k | 65k | 131k | 250k |
+|---|---|---|---|---|---|---|
+| Avalon generation | **109.6 t/s** | **119.8 t/s** | **118.3 t/s** | **112.2 t/s** | **108.1 t/s** | **94.5 t/s** |
+| Strata Balanced generation | 28.8 t/s | 36.5 t/s | 33.9 t/s | 31.6 t/s | 34.9 t/s | 32.3 t/s |
+| Avalon prefill | — | **3,947 t/s** | **4,031 t/s** | **3,923 t/s** | **3,753 t/s** | **3,489 t/s** |
+| Strata Balanced prefill | — | 480 t/s | 466 t/s | 448 t/s | 427 t/s | 394 t/s |
+
+A 250k-token prompt takes 72 s with Avalon, 10.6 min with Strata Balanced.
 
 ## Limits
 
 - **One model.** Avalon is tuned for Qwen3.8-Flash-Next; the GGUF files above use types and a layout stock llama.cpp
-  does not have. Other models run as in llama.cpp, without the expert cache work.
+  does not have. Qwen4-35B-A3B runs too ([above](#qwen4-35b-a3b)). Other models run as in llama.cpp, without the
+  expert cache work.
 - **GPUs measured.** One or two AMD RDNA3 GPUs (RX 7900 XT, single-GPU and 2-GPU `LLAMA_TP=1`; RDNA4 and RDNA2 by users)
   and pairs of NVIDIA GPUs with the pipeline stages (see above). More than two GPUs: untested.
 - **Tuned on RDNA3 with ROCm 7.2 and 10.2.** CUDA builds and was measured on rented RTX 4090s (see
@@ -456,6 +527,9 @@ and `test-backend-ops` — enabling higher-precision expert/hybrid GGUF packs (s
   is built on its GPU expert cache and LFU admission; buun's expert heat profile recorded the shipped
   `moe-cache-ranking.bin`, and the expert arena in RAM follows buun's RAM tier of hot experts. Thank you.
 - [thecodacus](https://github.com/thecodacus): the expert prefetch.
+- [ParadiceNZ](https://github.com/ParadiceNZ), [bilboquet](https://github.com/bilboquet) and
+  [Mariomarquezt](https://github.com/Mariomarquezt): Qwen4-35B-A3B on Avalon the day it came out, and its first fixes
+  ([#93](https://github.com/freriadoc/Avalon/issues/93), #94 – #98).
 - [ik_llama.cpp](https://github.com/ikawrakow/ik_llama.cpp) (Iwan Kawrakow): the IQ3_K and IQ3_KS types, the shared
   MTP head support.
 - [Strata](https://github.com/Niko1221/Strata) (Niko1221): the expert ranking format and the preload idea.
