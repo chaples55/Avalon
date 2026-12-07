@@ -315,7 +315,7 @@ bool localize(llama_hparams & hp, int nr, std::string & err) {
     if (hp.ssm_n_group / nr == 0) { err = "ssm_n_group too small to split"; return false; }
     if (hp.n_ff_shexp && hp.n_ff_shexp % nr) { err = "n_ff_shexp does not divide by the cards"; return false; }
 
-    const uint32_t nl = hp.n_layer();
+    const uint32_t nl = hp.n_layer() + (llama_tp_draft_on() ? hp.n_layer_nextn : 0);
     for (uint32_t il = 0; il < nl; ++il) {
         if (hp.n_head_arr[il] % nr || hp.n_head_kv_arr[il] % nr) {
             err = "layer " + std::to_string(il) + " heads do not divide by the cards";
@@ -646,6 +646,53 @@ extern "C" const llama_model_tensor_buft_override * llama_tp_buft_overrides(void
         return g_tp_merged_overrides.data();
     }
     return nullptr;
+}
+
+extern "C" bool llama_tp_draft_on(void) {
+    static const bool on = getenv("LLAMA_TP") && atoi(getenv("LLAMA_TP")) != 0 &&
+                           getenv("LLAMA_TP_DRAFT") && atoi(getenv("LLAMA_TP_DRAFT")) != 0;
+    return on;
+}
+
+static std::string g_tp_draft_model_path;
+extern "C" void llama_tp_set_draft_model_path(const char * path) { g_tp_draft_model_path = path ? path : ""; }
+extern "C" const char * llama_tp_draft_model_path(void) { return g_tp_draft_model_path.c_str(); }
+
+static const llama_model_tensor_buft_override * g_tp_draft_overrides = nullptr;
+static std::vector<llama_model_tensor_buft_override> g_tp_draft_merged_overrides;
+extern "C" void llama_tp_set_draft_buft_overrides(const llama_model_tensor_buft_override * o) { g_tp_draft_overrides = o; }
+extern "C" const llama_model_tensor_buft_override * llama_tp_draft_buft_overrides(void) {
+    if (!g_tp_cpu_buft) {
+        g_tp_cpu_buft = ggml_backend_cpu_buffer_type();
+    }
+    const bool vsplit = llama_tp_vocab_split_on();
+    g_tp_draft_merged_overrides.clear();
+    bool has_output = false;
+    bool has_exps   = false;
+    for (const auto * p = g_tp_draft_overrides; p && p->pattern; ++p) {
+        if (vsplit && strstr(p->pattern, "output") != nullptr) {
+            continue;
+        }
+        g_tp_draft_merged_overrides.push_back(*p);
+        if (strstr(p->pattern, "output") != nullptr) {
+            has_output = true;
+        }
+        if (strstr(p->pattern, "_exps") != nullptr && p->buft == g_tp_cpu_buft) {
+            has_exps = true;
+        }
+    }
+    if (!has_exps) {
+        for (const auto & o : g_tp_def_overrides) {
+            if (o.pattern && strstr(o.pattern, "_exps") != nullptr) {
+                g_tp_draft_merged_overrides.push_back({ o.pattern, g_tp_cpu_buft });
+            }
+        }
+    }
+    if (!has_output && !vsplit) {
+        g_tp_draft_merged_overrides.push_back({ "output\\.weight", g_tp_cpu_buft });
+    }
+    g_tp_draft_merged_overrides.push_back({ nullptr, nullptr });
+    return g_tp_draft_merged_overrides.data();
 }
 
 extern "C" void llama_tp_slots_reset(void) {

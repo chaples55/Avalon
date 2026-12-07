@@ -134,7 +134,7 @@ struct llama_context {
                               int64_t n_rows);                                              // llama_set_dflash_feat_from
     void set_nextn_layer_offset(int32_t offset);
     bool set_mtp_h_from(llama_context & tgt, const float * row_first);                    // llama_set_mtp_h_from
-    void set_mtp_h_window(int64_t row_base) { mtp_h_src.row_base = row_base; }             // llama_set_mtp_h_window
+    void set_mtp_h_window(int64_t row_base) { mtp_h_src.row_base = row_base; if (tp_rank1) tp_rank1->mtp_h_src.row_base = row_base; } // llama_set_mtp_h_window
     void set_causal_attn(bool value);
     void set_warmup(bool value);
 
@@ -389,6 +389,7 @@ private:
         std::vector<llama_token> argmax;
         uint64_t n_fast = 0;   // rows summarized
         uint64_t n_full = 0;   // of those, rows copied afterwards
+        std::vector<llama_token> d2t;   // optional cut-head draft row -> target token map
     } vtopk;
     void vtopk_materialize();
     void vtopk_merge();

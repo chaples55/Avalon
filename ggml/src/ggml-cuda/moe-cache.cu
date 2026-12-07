@@ -6458,7 +6458,12 @@ static bool moe_tp_owns_expert(int layer, int expert, int dev_logical, int main_
         return true;
     }
     if (layer < 0 || (main_last >= 0 && layer > main_last)) {
-        return true;   // guest / MTP draft layers stay 100% on GPU0
+        static const bool tp_draft = getenv("LLAMA_TP_DRAFT") && atoi(getenv("LLAMA_TP_DRAFT")) != 0;
+        if (!tp_draft) {
+            return true;   // guest / MTP draft layers stay 100% on GPU0
+        }
+        const uint8_t rank = dev_logical > 0 ? 1 : 0;
+        return (uint8_t) (expert & 1) == rank;
     }
     moe_tp_owner_init_once();
     const uint8_t rank = dev_logical > 0 ? 1 : 0;

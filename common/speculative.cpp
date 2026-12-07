@@ -1751,9 +1751,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             s.reset(common_sampler_init(llama_get_model(ctx_dft), sparams));
         }
 
-        // offload draft sampling to the backend
+        // offload draft sampling to the backend (disabled under LLAMA_TP_DRAFT=1 where TP vtopk handles sampling)
         backend_chains.assign(n_seq, nullptr);
-        if (this->params.backend_sampling) {
+        if (this->params.backend_sampling && !llama_tp_draft_on()) {
             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                 llama_sampler * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
                 llama_sampler_chain_add(chain, llama_sampler_init_top_k(10));
@@ -3484,8 +3484,9 @@ common_speculative_init_result::common_speculative_init_result(
     // context is created with chains of that shape, so its first reservations already include the sampling graph.
     // Attached only later, they made the context reserve again with a compute buffer a few KiB larger: freed and
     // allocated again (694 MiB at 256k) after the expert cache was sized, a step above the VRAM peak.
+    const bool tp_draft_split = spec_mtp && has_draft && llama_tp_draft_on();
     std::vector<llama_sampler_seq_config> sampler_configs;
-    if (spec_mtp && params.speculative.draft.backend_sampling) {
+    if (spec_mtp && params.speculative.draft.backend_sampling && !tp_draft_split) {
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) cparams.n_seq_max; ++seq_id) {
             llama_sampler * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
             llama_sampler_chain_add(chain, llama_sampler_init_top_k(10));
@@ -3499,7 +3500,14 @@ common_speculative_init_result::common_speculative_init_result(
     std::string model_path;
     if (has_draft) {
         model_path = params.speculative.draft.mparams.path;
-        LOG_INF("%s: loading draft model '%s'\n", __func__, model_path.c_str());
+        LOG_INF("%s: loading draft model '%s'%s\n", __func__, model_path.c_str(),
+                tp_draft_split ? " (LLAMA_TP_DRAFT=1: 2-GPU TP split)" : "");
+        if (tp_draft_split) {
+            mparams.tp_rank   = 0;
+            mparams.tp_nranks = 2;
+            llama_tp_set_draft_model_path(model_path.c_str());
+            llama_tp_set_draft_buft_overrides(mparams.tensor_buft_overrides);
+        }
 
         llama_model * model_dft = llama_model_load_from_file(model_path.c_str(), mparams);
         if (model_dft == NULL) {

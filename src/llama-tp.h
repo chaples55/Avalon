@@ -24,6 +24,7 @@ void llama_tp_share_ple_set(void * data, size_t bytes);
 void * llama_tp_share_ple_get(size_t bytes);
 bool llama_tp_expert_split_on(void);
 bool llama_tp_vocab_split_on(void);
+bool llama_tp_draft_on(void);
 #ifdef __cplusplus
 }
 #endif

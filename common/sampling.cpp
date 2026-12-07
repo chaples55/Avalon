@@ -340,13 +340,15 @@ bool common_sampler::set_logits_topk(struct llama_context * ctx, int idx) {
     if (!llama_get_logits_topk_ith(ctx, idx, &ids, &vals, &n, &thresh, nullptr, &maxv, &lse)) {
         return false;
     }
-    if (n <= 0 || !std::isfinite(thresh)) {
+    if (n <= 0 || std::isnan(thresh) || thresh == INFINITY) {
         return false;
     }
     // Every unseen token has logit <= thresh, bias <= bias_out_max, and (under monotone non-increasing penalties)
-    // post-penalty logit <= thresh + bias_out_max.
-    const float bound = thresh + bias_out_max(chain_bias, ids, n);
-    if (!std::isfinite(bound)) {
+    // post-penalty logit <= thresh + bias_out_max. When thresh == -INFINITY (e.g. sparse head-screen output),
+    // the entire finite support is already in ids[0..n-1].
+    const float bmax  = bias_out_max(chain_bias, ids, n);
+    const float bound = (thresh == -INFINITY && bmax < INFINITY) ? -INFINITY : (thresh + bmax);
+    if (std::isnan(bound) || bound == INFINITY) {
         return false;
     }
 
@@ -398,7 +400,10 @@ bool common_sampler::set_logits_topk(struct llama_context * ctx, int idx) {
 
     const int32_t min_keep = std::max<int32_t>(1, vtopk_min_keep);
     bool pass = false;
-    if (vtopk_gate == VTOPK_GATE_TOP_K) {
+    if (bound == -INFINITY) {
+        // Every unseen token has logit -INFINITY: the entire finite support is already in ids[0..n-1].
+        pass = above >= 1;
+    } else if (vtopk_gate == VTOPK_GATE_TOP_K) {
         pass = above >= topk_chain_k;
     } else if (vtopk_gate == VTOPK_GATE_MIN_P) {
         const float cutoff = eff_max + vtopk_temp * logf(vtopk_p);

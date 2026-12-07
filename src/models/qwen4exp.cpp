@@ -840,7 +840,7 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
 
 llama_model_qwen4exp::graph_mtp::graph_mtp(const llama_model & model, const llm_graph_params & params) :
     graph(model, params, no_build{}) {
-    tp_draft = true;   // MTP draft graph: no cross-rank exchange until T5
+    tp_draft = !(llama_tp_draft_on() && llama_tp_get_rank() >= 0 && !hparams.no_alloc);
     GGML_ASSERT(hparams.n_layer_nextn == 1 && "qwen4exp MTP has a single block");
     ASSERT_EMBD_OR_TOKEN(ubatch);
 
@@ -981,7 +981,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llama_model & model, const llm_
 
     // only the output rows go through the FFN when nothing reads the others (the attention above has
     // written every token's KV): a catch-up decode with no output (process()) then skips the MoE
-    tp_draft = true;   // MTP draft graph - exchanges are disabled until T5
+    tp_draft = !(llama_tp_draft_on() && llama_tp_get_rank() >= 0 && !hparams.no_alloc);
     const bool out_early = inp_out_ids && (cparams.embeddings_nextn_masked || !cparams.embeddings_nextn);
     if (out_early) {
         const int64_t n_out = inp_out_ids->ne[0];
@@ -1018,7 +1018,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llama_model & model, const llm_
         ggml_set_input(cur);
     }
 
-    if (model.d2t) {
+    if (model.d2t && (tp_draft || !llama_tp_vocab_split_on())) {
         // cut head: scatter its logits to the target vocabulary, -inf elsewhere
         const int64_t n_draft_vocab = cur->ne[0];
         const int64_t n_outputs     = cur->ne[1];

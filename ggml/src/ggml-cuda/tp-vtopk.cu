@@ -60,17 +60,27 @@ static __global__ void __launch_bounds__(VTK_THREADS) k_vtopk(
     __shared__ float    s_th[VTK_NTH];
     __shared__ float    s_t;
     __shared__ float    s_hi;
-    __shared__ int      s_state;   // 0: searching, 1: found s_t, 2: give up
+    __shared__ int      s_state;   // 0: searching, 1: found s_t, 2: give up, 3: sparse finite <= VTK_CAP
     __shared__ uint32_t s_n;
+    __shared__ uint32_t s_fin;
 
-    // pass 0: copy; online maximum, sum of exp and first argmax
-    float m = -INFINITY;
-    float s = 0.0f;
-    int   a = INT_MAX;
+    if (tid == 0) {
+        s_fin = 0;
+    }
+    __syncthreads();
+
+    // pass 0: copy; online maximum, sum of exp, finite count, and first argmax
+    float    m   = -INFINITY;
+    float    s   = 0.0f;
+    int      a   = INT_MAX;
+    uint32_t fin = 0;
     for (int64_t i = tid; i < ncols; i += VTK_THREADS) {
         const float v = xr[i];
         if (cr) {
             cr[i] = v;
+        }
+        if (v > -INFINITY) {
+            ++fin;
         }
         if (v > m) {
             s = s * expf(m - v) + 1.0f;   // m = -inf: s is 0
@@ -78,6 +88,12 @@ static __global__ void __launch_bounds__(VTK_THREADS) k_vtopk(
             a = (int) i;                  // i grows: the first index of a value equal to the maximum stays
         } else if (v > -INFINITY) {       // NaN and -inf add nothing
             s += expf(v - m);
+        }
+    }
+    {
+        const uint32_t wf = vtk_wsum(fin);
+        if ((tid & 31) == 0) {
+            atomicAdd(&s_fin, wf);
         }
     }
     rm[tid] = m;
@@ -99,11 +115,19 @@ static __global__ void __launch_bounds__(VTK_THREADS) k_vtopk(
     const float M = rm[0];
     const uint32_t k_want = ncols < GGML_CUDA_VTOPK_K ? (uint32_t) ncols : (uint32_t) GGML_CUDA_VTOPK_K;
 
+    const uint32_t n_fin = s_fin;
     // the search for t: thresholds M - d for d = 1, 2, 4, ..., 128; then VTK_NTH steps between the last two that
-    // bracket [K, CAP], up to three times
+    // bracket [K, CAP], up to three times. Sparse outputs (e.g. head-screen with <= VTK_CAP finite values) skip search.
     if (tid == 0) {
-        s_state = M == -INFINITY || M != M ? 2 : 0;
-        s_hi    = M;
+        if (M == -INFINITY || M != M || n_fin == 0) {
+            s_state = 2;
+        } else if (n_fin <= VTK_CAP) {
+            s_state = 3;
+            s_t     = -INFINITY;
+        } else {
+            s_state = 0;
+        }
+        s_hi = M;
         for (int j = 0; j < VTK_NTH; ++j) {
             s_th[j] = M - (float) (1 << j);
         }
@@ -168,26 +192,27 @@ static __global__ void __launch_bounds__(VTK_THREADS) k_vtopk(
     }
 
     ggml_cuda_vtopk_row * o = out + row;
-    if (s_state != 1) {
+    if (s_state != 1 && s_state != 3) {
         if (tid == 0) {
             o->max_logit = M;
             o->argmax    = ra[0] == INT_MAX ? -1 : ra[0] + id_off;
             o->lse       = M == -INFINITY ? -INFINITY : M + logf(rs[0]);
-            o->kth       = INFINITY;
+            o->kth       = M == -INFINITY ? -INFINITY : INFINITY;
             o->n         = 0;
         }
         return;
     }
 
-    // collect the elements >= t (at most CAP), pad with keys below everything, sort by key then id
+    // collect the elements >= t (or all finite elements for s_state == 3), pad with keys below everything, sort descending
     if (tid == 0) {
         s_n = 0;
     }
     __syncthreads();
     const float t = s_t;
+    const bool sparse = (s_state == 3);
     for (int64_t i = tid; i < ncols; i += VTK_THREADS) {
         const float v = xr[i];
-        if (v >= t) {
+        if (sparse ? (v > -INFINITY) : (v >= t)) {
             const uint32_t slot = atomicAdd(&s_n, 1u);
             if (slot < VTK_CAP) {
                 s_key[slot] = vtk_key(v);
@@ -224,7 +249,8 @@ static __global__ void __launch_bounds__(VTK_THREADS) k_vtopk(
             __syncthreads();
         }
     }
-    if ((uint32_t) tid < k_want) {
+    const uint32_t k_out = (sparse && n_c < k_want) ? n_c : k_want;
+    if ((uint32_t) tid < k_out) {
         o->ids[tid]    = s_id[tid] + id_off;
         o->logits[tid] = xr[s_id[tid]];
     }
@@ -232,8 +258,8 @@ static __global__ void __launch_bounds__(VTK_THREADS) k_vtopk(
         o->max_logit = M;
         o->argmax    = ra[0] == INT_MAX ? -1 : ra[0] + id_off;
         o->lse       = M + logf(rs[0]);
-        o->kth       = xr[s_id[k_want - 1]];
-        o->n         = (int32_t) k_want;
+        o->kth       = (sparse && n_c <= k_want) ? -INFINITY : xr[s_id[k_out - 1]];
+        o->n         = (int32_t) k_out;
     }
 }
 

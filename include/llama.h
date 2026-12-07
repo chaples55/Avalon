@@ -560,6 +560,11 @@ extern "C" {
     LLAMA_API void        llama_tp_slots_reset(void);
     LLAMA_API void        llama_tp_set_buft_overrides(const struct llama_model_tensor_buft_override * o);
     LLAMA_API const struct llama_model_tensor_buft_override * llama_tp_buft_overrides(void);
+    LLAMA_API bool        llama_tp_draft_on(void);
+    LLAMA_API void        llama_tp_set_draft_model_path(const char * path);
+    LLAMA_API const char * llama_tp_draft_model_path(void);
+    LLAMA_API void        llama_tp_set_draft_buft_overrides(const struct llama_model_tensor_buft_override * o);
+    LLAMA_API const struct llama_model_tensor_buft_override * llama_tp_draft_buft_overrides(void);
 
 
     // Load a model from an open FILE pointer
