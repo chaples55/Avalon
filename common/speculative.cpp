@@ -1959,14 +1959,75 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
 
         auto * ctx_dft = this->params.ctx_dft;
-        const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
+        const llama_pos kv_pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
+        const llama_pos def_pos_max = (seq_id >= 0 && seq_id < (llama_seq_id) n_seq && !defer_pos[seq_id].empty())
+            ? defer_pos[seq_id].back() : -1;
+        const llama_pos pos_max = std::max(kv_pos_max, def_pos_max);
 
         if (pos_max < N - 1 && !is_mem_shared) {
-            SPC_WRN("ctx_dft pos_max=%d < N-1=%d - "
+            SPC_WRN("ctx_dft pos_max=%d (kv=%d defer=%d) < N-1=%d - "
                     "process() hook may not have run on every prefill ubatch "
                     "(need_embd / output flag on every prompt position?). "
                     "Drafts may degrade.\n",
-                    (int) pos_max, N - 1);
+                    (int) pos_max, (int) kv_pos_max, (int) def_pos_max, N - 1);
+        }
+    }
+
+    static constexpr uint32_t MTP_STATE_MAGIC = 0x4D545031u; // "MTP1"
+
+    bool get_state(llama_seq_id seq_id, std::vector<uint8_t> & data) const override {
+        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return false;
+        }
+        const uint32_t n_def = (uint32_t) defer_tok[seq_id].size();
+        const size_t pend_bytes = (size_t) n_embd * sizeof(float);
+        const size_t tok_bytes  = (size_t) n_def * sizeof(llama_token);
+        const size_t pos_bytes  = (size_t) n_def * sizeof(llama_pos);
+        const size_t dh_bytes   = (size_t) n_def * (size_t) n_embd * sizeof(float);
+        if (pending_h[seq_id].size() != (size_t) n_embd || defer_pos[seq_id].size() != n_def ||
+                defer_h[seq_id].size() != (size_t) n_def * (size_t) n_embd) {
+            return false;
+        }
+        data.resize(3 * sizeof(uint32_t) + pend_bytes + tok_bytes + pos_bytes + dh_bytes);
+        uint8_t * p = data.data();
+        const uint32_t hdr[3] = { MTP_STATE_MAGIC, (uint32_t) n_embd, n_def };
+        std::memcpy(p, hdr, sizeof(hdr)); p += sizeof(hdr);
+        std::memcpy(p, pending_h[seq_id].data(), pend_bytes); p += pend_bytes;
+        if (n_def > 0) {
+            std::memcpy(p, defer_tok[seq_id].data(), tok_bytes); p += tok_bytes;
+            std::memcpy(p, defer_pos[seq_id].data(), pos_bytes); p += pos_bytes;
+            std::memcpy(p, defer_h[seq_id].data(),   dh_bytes);  p += dh_bytes;
+        }
+        return true;
+    }
+
+    void set_state(llama_seq_id seq_id, const std::vector<uint8_t> & data) override {
+        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq || data.size() < 3 * sizeof(uint32_t)) {
+            return;
+        }
+        uint32_t hdr[3];
+        std::memcpy(hdr, data.data(), sizeof(hdr));
+        if (hdr[0] != MTP_STATE_MAGIC || (int32_t) hdr[1] != n_embd) {
+            return;
+        }
+        const uint32_t n_def = hdr[2];
+        const size_t pend_bytes = (size_t) n_embd * sizeof(float);
+        const size_t tok_bytes  = (size_t) n_def * sizeof(llama_token);
+        const size_t pos_bytes  = (size_t) n_def * sizeof(llama_pos);
+        const size_t dh_bytes   = (size_t) n_def * (size_t) n_embd * sizeof(float);
+        if (data.size() != sizeof(hdr) + pend_bytes + tok_bytes + pos_bytes + dh_bytes) {
+            return;
+        }
+        const uint8_t * p = data.data() + sizeof(hdr);
+        pending_h[seq_id].resize(n_embd);
+        std::memcpy(pending_h[seq_id].data(), p, pend_bytes); p += pend_bytes;
+        defer_tok[seq_id].resize(n_def);
+        defer_pos[seq_id].resize(n_def);
+        defer_h[seq_id].resize((size_t) n_def * (size_t) n_embd);
+        if (n_def > 0) {
+            std::memcpy(defer_tok[seq_id].data(), p, tok_bytes); p += tok_bytes;
+            std::memcpy(defer_pos[seq_id].data(), p, pos_bytes); p += pos_bytes;
+            std::memcpy(defer_h[seq_id].data(),   p, dh_bytes);  p += dh_bytes;
         }
     }
 
