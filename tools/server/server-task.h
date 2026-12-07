@@ -537,6 +537,18 @@ struct server_task_result_error : server_task_result {
     virtual json to_json() override;
 };
 
+struct server_prompt_cache_stats {
+    bool     enabled     = false;
+    size_t   parked      = 0;
+    size_t   bytes       = 0;
+    size_t   tokens      = 0;
+    size_t   limit_bytes = 0;
+    uint64_t parks       = 0;
+    uint64_t restores    = 0;
+    uint64_t skips       = 0;
+    uint64_t evictions   = 0;
+};
+
 // used by /metrics API
 struct server_task_result_metrics : server_task_result {
     // these are immediate stats, not accumulated (server_metrics is cumulative)
@@ -547,6 +559,9 @@ struct server_task_result_metrics : server_task_result {
 
     // the memory composition and the expert cache's counters, taken when the request was served
     llama_memory_report report;
+
+    // RAM prompt/conversation cache stats
+    server_prompt_cache_stats prompt_cache_stats;
 
     virtual json to_json() override;
 
@@ -661,9 +676,17 @@ struct server_prompt_cache_state {
 };
 
 struct server_prompt_cache {
-    server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens) {
-        this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);
-        this->limit_tokens = limit_tokens;
+    server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens,
+                        int32_t min_tokens = 4096, int32_t park_gain = 2048,
+                        int32_t limit_slots = 0, int32_t headroom_mib = 4096,
+                        int32_t park_checkpoints = 2) {
+        this->limit_size       = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);
+        this->limit_tokens     = limit_tokens;
+        this->min_tokens       = min_tokens > 0 ? (size_t) min_tokens : 0;
+        this->park_gain        = park_gain  > 0 ? (size_t) park_gain  : 0;
+        this->limit_slots      = limit_slots > 0 ? (size_t) limit_slots : 0;
+        this->headroom_bytes   = headroom_mib > 0 ? 1024ull*1024ull*(size_t) headroom_mib : 0;
+        this->park_checkpoints = park_checkpoints;
     }
 
     std::list<server_prompt_cache_state> states;
@@ -674,9 +697,28 @@ struct server_prompt_cache {
     // in tokens, 0 = no limit
     size_t limit_tokens = 0;
 
+    // Strata-style conversation parking guards
+    size_t  min_tokens       = 4096;
+    size_t  park_gain        = 2048;
+    size_t  limit_slots      = 0;
+    size_t  headroom_bytes   = 4096ull * 1024ull * 1024ull;
+    int32_t park_checkpoints = 2;
+
+    // Cumulative counters for /metrics
+    uint64_t n_parks     = 0;
+    uint64_t n_restores  = 0;
+    uint64_t n_skips     = 0;
+    uint64_t n_evictions = 0;
+
     size_t size() const;
 
     size_t n_tokens() const;
+
+    bool should_park(size_t n_prompt_tokens, int lcp_incoming);
+
+    bool has_better_match(const server_tokens & tokens_new, int lcp_live) const;
+
+    server_prompt_cache_stats get_stats() const;
 
     server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft);
 

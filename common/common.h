@@ -671,9 +671,14 @@ struct common_params {
     int32_t n_ctx_checkpoints   = 32;    // max number of context checkpoints per slot
     int32_t kv_unified_per_slot = 0;     // max context per parallel slot; 0 = unset
     int32_t checkpoint_min_step = 8192;  // minimum spacing between context checkpoints
-    int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
+    int32_t cache_ram_mib              = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
+    int32_t cache_ram_min_tokens       = 4096;  // minimum prompt tokens required to park a conversation (0 = no min)
+    int32_t cache_ram_park_gain        = 2048;  // minimum unique tokens beyond incoming LCP to park (0 = no min)
+    int32_t cache_ram_slots            = 0;     // max parked conversations in RAM (0 = unlimited)
+    int32_t cache_ram_headroom_mib     = 4096;  // minimum live host/cgroup RAM headroom in MiB before parking (0 = off)
+    int32_t cache_ram_park_checkpoints = 2;     // max checkpoints kept per parked conversation (-1 = all, 0 = none)
 
-    bool    cache_ram_set       = false; // --cache-ram given explicitly (otherwise disabled when the model exceeds RAM)
+    bool    cache_ram_set              = false; // --cache-ram given explicitly (otherwise disabled when the model exceeds RAM)
     std::string public_path   = "";                                                                         // NOLINT
     std::string api_prefix    = "";                                                                         // NOLINT
     std::string chat_template = "";                                                                         // NOLINT

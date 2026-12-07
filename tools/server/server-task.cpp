@@ -1734,6 +1734,23 @@ std::string server_task_result_metrics::to_metrics() {
                 "Prompt tokens reused from the cache, over all prompt tokens", "",
                 n_prompt_all > 0.0 ? (double) metrics.n_prompt_cached / n_prompt_all : 0.0);
 
+        if (prompt_cache_stats.enabled) {
+            add_avalon(ss, seen, "gauge", "prompt_cache_parked",
+                    "Number of conversations currently parked in RAM prompt cache", "", (double) prompt_cache_stats.parked);
+            add_avalon(ss, seen, "gauge", "prompt_cache_bytes",
+                    "RAM bytes held by parked conversations in prompt cache", "", (double) prompt_cache_stats.bytes);
+            add_avalon(ss, seen, "gauge", "prompt_cache_tokens",
+                    "Total tokens held across parked conversations in prompt cache", "", (double) prompt_cache_stats.tokens);
+            add_avalon(ss, seen, "counter", "prompt_cache_parks_total",
+                    "Total conversations parked into RAM prompt cache", "", (double) prompt_cache_stats.parks);
+            add_avalon(ss, seen, "counter", "prompt_cache_restores_total",
+                    "Total conversations restored from RAM prompt cache", "", (double) prompt_cache_stats.restores);
+            add_avalon(ss, seen, "counter", "prompt_cache_skips_total",
+                    "Total park attempts skipped by guard policies", "", (double) prompt_cache_stats.skips);
+            add_avalon(ss, seen, "counter", "prompt_cache_evictions_total",
+                    "Total parked conversations evicted by size/slot/token limits", "", (double) prompt_cache_stats.evictions);
+        }
+
         for (int i = 0; i < report.moe.n_devices; i++) {
             const struct ggml_moe_cache_device_stats & ds  = report.moe.devices[i];
             const std::string                          dev = avalon_device_name(ds.logical);
@@ -1871,6 +1888,54 @@ json server_task_result_apply_lora::to_json() {
 //
 // server_prompt_cache
 //
+static size_t server_prompt_cache_host_avail_bytes() {
+    size_t mem_avail = 0;
+#if defined(__linux__)
+    if (FILE * f = fopen("/proc/meminfo", "r")) {
+        char line[256];
+        while (fgets(line, sizeof(line), f)) {
+            unsigned long long kb = 0;
+            if (sscanf(line, "MemAvailable: %llu kB", &kb) == 1) {
+                mem_avail = (size_t) kb * 1024ull;
+                break;
+            }
+        }
+        fclose(f);
+    }
+    // Also honor cgroup v2 memory.max - memory.current when capped (e.g. LXC / Docker)
+    size_t cg_max = 0, cg_cur = 0;
+    bool have_cg_max = false, have_cg_cur = false;
+    if (FILE * f = fopen("/sys/fs/cgroup/memory.max", "r")) {
+        char buf[64] = {};
+        if (fgets(buf, sizeof(buf), f) && strncmp(buf, "max", 3) != 0) {
+            unsigned long long v = 0;
+            if (sscanf(buf, "%llu", &v) == 1 && v > 0) {
+                cg_max = (size_t) v;
+                have_cg_max = true;
+            }
+        }
+        fclose(f);
+    }
+    if (have_cg_max) {
+        if (FILE * f = fopen("/sys/fs/cgroup/memory.current", "r")) {
+            unsigned long long v = 0;
+            if (fscanf(f, "%llu", &v) == 1) {
+                cg_cur = (size_t) v;
+                have_cg_cur = true;
+            }
+            fclose(f);
+        }
+    }
+    if (have_cg_max && have_cg_cur) {
+        const size_t cg_avail = cg_max > cg_cur ? (cg_max - cg_cur) : 0;
+        if (mem_avail == 0 || cg_avail < mem_avail) {
+            mem_avail = cg_avail;
+        }
+    }
+#endif
+    return mem_avail;
+}
+
 size_t server_prompt_cache::size() const {
     size_t res = 0;
 
@@ -1891,20 +1956,89 @@ size_t server_prompt_cache::n_tokens() const {
     return res;
 }
 
+bool server_prompt_cache::should_park(size_t n_prompt_tokens, int lcp_incoming) {
+    if (n_prompt_tokens == 0) {
+        return false;
+    }
+    if (min_tokens > 0 && n_prompt_tokens < min_tokens) {
+        n_skips++;
+        SRV_INF("prompt cache: skip park (min_tokens: %zu < %zu)\n", n_prompt_tokens, min_tokens);
+        return false;
+    }
+    if (park_gain > 0 && lcp_incoming >= 0) {
+        const size_t unique_tail = n_prompt_tokens > (size_t) lcp_incoming ? (n_prompt_tokens - (size_t) lcp_incoming) : 0;
+        if (unique_tail < park_gain) {
+            n_skips++;
+            SRV_INF("prompt cache: skip park (park_gain: unique=%zu < %zu, tok=%zu, lcp=%d)\n",
+                    unique_tail, park_gain, n_prompt_tokens, lcp_incoming);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool server_prompt_cache::has_better_match(const server_tokens & tokens_new, int lcp_live) const {
+    if (tokens_new.empty()) {
+        return false;
+    }
+    for (const auto & st : states) {
+        if (st.prompt.tokens.empty()) {
+            continue;
+        }
+        const int lcp_cur = st.prompt.tokens.get_common_prefix(tokens_new);
+        if (lcp_cur <= lcp_live) {
+            continue;
+        }
+        const float f_keep_cur = float(lcp_cur) / st.prompt.tokens.size();
+        if (f_keep_cur >= 0.25f) {
+            return true;
+        }
+    }
+    return false;
+}
+
+server_prompt_cache_stats server_prompt_cache::get_stats() const {
+    server_prompt_cache_stats st;
+    st.enabled     = true;
+    st.parked      = states.size();
+    st.bytes       = size();
+    st.tokens      = n_tokens();
+    st.limit_bytes = limit_size;
+    st.parks       = n_parks;
+    st.restores    = n_restores;
+    st.skips       = n_skips;
+    st.evictions   = n_evictions;
+    return st;
+}
+
 server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft) {
-    // first check if the current state is contained fully in the cache
+    // first check if the current state is contained fully in the cache (touch as MRU!)
     for (auto it = states.begin(); it != states.end(); ++it) {
         const int cur_lcp_len = it->prompt.tokens.get_common_prefix(prompt.tokens);
 
         if (cur_lcp_len == (int) prompt.tokens.size()) {
-            SRV_TRC("%s", " - prompt is already in the cache, skipping\n");
+            // true LRU touch: move hit to back
+            states.splice(states.end(), states, it);
+            n_skips++;
+            SRV_INF("prompt cache: skip park (already cached: %zu tok, touched LRU)\n", prompt.tokens.size());
             return nullptr;
         }
     }
 
-    // calculate checkpoints size to see if it will fit with the prompt
+    // Trim checkpoints for the parked copy so long sessions stay compact in RAM
+    decltype(prompt.checkpoints) parked_ckpts;
+    const size_t orig_ckpts = prompt.checkpoints.size();
+    if (park_checkpoints < 0) {
+        parked_ckpts = prompt.checkpoints;
+    } else if (park_checkpoints > 0 && orig_ckpts > 0) {
+        const size_t keep = std::min<size_t>(orig_ckpts, (size_t) park_checkpoints);
+        auto it_start = prompt.checkpoints.begin();
+        std::advance(it_start, orig_ckpts - keep);
+        parked_ckpts.assign(it_start, prompt.checkpoints.end());
+    }
+
     size_t checkpoints_size = 0;
-    for (const auto & ckpt : prompt.checkpoints) {
+    for (const auto & ckpt : parked_ckpts) {
         checkpoints_size += ckpt.size();
     }
 
@@ -1912,9 +2046,23 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
 
     // skip over-limit entries to avoid disturbing the cache
     if (limit_size > 0 && state_size_new > limit_size) {
-        SRV_WRN(" - prompt state size %.3f MiB exceeds cache size limit %.3f MiB, skipping\n",
-                state_size_new / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0));
+        n_skips++;
+        SRV_INF("prompt cache: skip park (exceeds limit: %.1f MiB > %.1f MiB, tok=%zu, ckpts=%zu->%zu)\n",
+                state_size_new / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0),
+                prompt.tokens.size(), orig_ckpts, parked_ckpts.size());
         return nullptr;
+    }
+
+    // cgroup / host RAM headroom guard: never reclaim mmap'd model pages
+    if (headroom_bytes > 0) {
+        const size_t avail = server_prompt_cache_host_avail_bytes();
+        if (avail > 0 && avail < state_size_new + headroom_bytes) {
+            n_skips++;
+            SRV_INF("prompt cache: skip park (RAM headroom: avail=%.1f MiB < need=%.1f + headroom=%.1f MiB, tok=%zu)\n",
+                    avail / (1024.0 * 1024.0), state_size_new / (1024.0 * 1024.0),
+                    headroom_bytes / (1024.0 * 1024.0), prompt.tokens.size());
+            return nullptr;
+        }
     }
 
     // remove any cached prompts that are fully contained in the current prompt
@@ -1933,8 +2081,19 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     if (limit_size > 0) {
         // make room before allocating the new vectors to avoid breaching the limit
         while (!states.empty() && size() + state_size_new > limit_size) {
-            SRV_WRN(" - making room for prompt cache entry, removing oldest entry (size = %.3f MiB)\n",
-                    states.front().size() / (1024.0 * 1024.0));
+            n_evictions++;
+            SRV_INF("prompt cache: evict LRU (size_limit: %zu tok, %.1f MiB)\n",
+                    states.front().prompt.tokens.size(), states.front().size() / (1024.0 * 1024.0));
+
+            states.pop_front();
+        }
+    }
+
+    if (limit_slots > 0) {
+        while (!states.empty() && states.size() + 1 > limit_slots) {
+            n_evictions++;
+            SRV_INF("prompt cache: evict LRU (slot_limit=%zu: %zu tok, %.1f MiB)\n",
+                    limit_slots, states.front().prompt.tokens.size(), states.front().size() / (1024.0 * 1024.0));
 
             states.pop_front();
         }
@@ -1962,7 +2121,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     states.push_back({
         /*.prompt =*/ {
             /*.tokens      =*/ prompt.tokens.clone(),
-            /*.checkpoints =*/ prompt.checkpoints,
+            /*.checkpoints =*/ std::move(parked_ckpts),
         },
         /*.data   =*/ {
             /*.main =*/ std::move(state_data_tgt),
@@ -1970,25 +2129,33 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         },
     });
 
+    n_parks++;
+    SRV_INF("prompt cache: parked %zu tok (%.1f MiB, ckpts %zu->%zu; now %zu parked / %.1f MiB)\n",
+            prompt.tokens.size(), state_size_new / (1024.0 * 1024.0), orig_ckpts, states.back().prompt.checkpoints.size(),
+            states.size(), size() / (1024.0 * 1024.0));
+
     return &states.back();
 }
 
 bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot) {
-    const int lcp_best = prompt.tokens.get_common_prefix(tokens_new);
+    int lcp_best = prompt.tokens.get_common_prefix(tokens_new);
 
-    float f_keep_best = prompt.tokens.size() > 0 ? float(lcp_best) / prompt.tokens.size() : -1.0f; // empty slot: any cache entry wins
-    float f_sim_best  = float(lcp_best) / tokens_new.size();
+    float f_keep_best = prompt.tokens.size() > 0 ? float(lcp_best) / prompt.tokens.size() : -1.0f;
+    float f_sim_best  = !tokens_new.empty() ? float(lcp_best) / tokens_new.size() : 0.0f;
 
-    SRV_TRC(" - looking for better prompt, base f_keep = %.3f, f_sim = %.3f\n", f_keep_best, f_sim_best);
+    SRV_TRC(" - looking for better prompt, base lcp = %d, f_keep = %.3f, f_sim = %.3f\n", lcp_best, f_keep_best, f_sim_best);
 
     auto it_best = states.end();
 
-    // find the most similar cached prompt, that would also preserve the most context
+    // Pick the parked entry with the strictly longest LCP (subject to f_keep >= 0.25)
     for (auto it = states.begin(); it != states.end(); ++it) {
+        if (it->prompt.tokens.empty()) {
+            continue;
+        }
         const int lcp_cur = it->prompt.tokens.get_common_prefix(tokens_new);
 
         const float f_keep_cur = float(lcp_cur) / it->prompt.tokens.size();
-        const float f_sim_cur  = float(lcp_cur) / tokens_new.size();
+        const float f_sim_cur  = !tokens_new.empty() ? float(lcp_cur) / tokens_new.size() : 0.0f;
 
         SRV_TRC("   - prompt with length %7zu, lcp = %7d, f_keep = %.3f, f_sim = %.3f\n", it->prompt.tokens.size(), lcp_cur, f_keep_cur, f_sim_cur);
 
@@ -1997,7 +2164,8 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             continue;
         }
 
-        if (f_keep_best < f_keep_cur && f_sim_best < f_sim_cur) {
+        if (lcp_cur > lcp_best || (lcp_cur == lcp_best && it_best != states.end() && f_keep_cur > f_keep_best)) {
+            lcp_best    = lcp_cur;
             f_keep_best = f_keep_cur;
             f_sim_best  = f_sim_cur;
 
@@ -2006,7 +2174,11 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
     }
 
     if (it_best != states.end()) {
-        SRV_TRC(" - found better prompt with f_keep = %.3f, f_sim = %.3f\n", f_keep_best, f_sim_best);
+        const int64_t t0 = ggml_time_us();
+        const size_t restored_bytes = it_best->size();
+        const size_t restored_toks  = it_best->prompt.tokens.size();
+
+        SRV_TRC(" - found better prompt with lcp = %d, f_keep = %.3f, f_sim = %.3f\n", lcp_best, f_keep_best, f_sim_best);
 
         {
             auto & data = it_best->data.main;
@@ -2045,6 +2217,11 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         prompt = std::move(it_best->prompt);
 
         states.erase(it_best);
+        n_restores++;
+
+        SRV_INF("prompt cache: restored %zu tok (lcp %d/%zu, %.1f MiB, %.1f ms; %zu parked remaining)\n",
+                restored_toks, lcp_best, tokens_new.size(), restored_bytes / (1024.0 * 1024.0),
+                (ggml_time_us() - t0) / 1000.0, states.size());
     }
 
     return true;
@@ -2053,7 +2230,19 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 void server_prompt_cache::update() {
     if (limit_size > 0) {
         while (!states.empty() && size() > limit_size) {
-            SRV_WRN(" - cache size limit reached, removing oldest entry (size = %.3f MiB)\n", states.front().size() / (1024.0 * 1024.0));
+            n_evictions++;
+            SRV_INF("prompt cache: evict LRU (size_limit: %zu tok, %.1f MiB)\n",
+                    states.front().prompt.tokens.size(), states.front().size() / (1024.0 * 1024.0));
+
+            states.pop_front();
+        }
+    }
+
+    if (limit_slots > 0) {
+        while (!states.empty() && states.size() > limit_slots) {
+            n_evictions++;
+            SRV_INF("prompt cache: evict LRU (slot_limit=%zu: %zu tok, %.1f MiB)\n",
+                    limit_slots, states.front().prompt.tokens.size(), states.front().size() / (1024.0 * 1024.0));
 
             states.pop_front();
         }
@@ -2067,8 +2256,9 @@ void server_prompt_cache::update() {
 
     if (limit_tokens > 0) {
         while (!states.empty() && n_tokens() > limit_tokens_cur) {
-            SRV_WRN(" - cache token limit (%zu, est: %zu) reached, removing oldest entry (size = %.3f MiB)\n",
-                    limit_tokens, limit_tokens_cur, states.front().size() / (1024.0 * 1024.0));
+            n_evictions++;
+            SRV_INF("prompt cache: evict LRU (token_limit=%zu: %zu tok, %.1f MiB)\n",
+                    limit_tokens_cur, states.front().prompt.tokens.size(), states.front().size() / (1024.0 * 1024.0));
 
             states.pop_front();
         }

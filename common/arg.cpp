@@ -1684,6 +1684,53 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_RAM").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
+        {"--cache-ram-min-tokens"}, "N",
+        string_format("minimum prompt length in tokens to park into RAM prompt cache (default: %d, 0 = no minimum)", params.cache_ram_min_tokens),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("cache-ram-min-tokens must be non-negative");
+            }
+            params.cache_ram_min_tokens = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_RAM_MIN_TOKENS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-ram-park-gain"}, "N",
+        string_format("minimum unique tokens beyond incoming LCP required to park outgoing slot (default: %d, 0 = no minimum)", params.cache_ram_park_gain),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("cache-ram-park-gain must be non-negative");
+            }
+            params.cache_ram_park_gain = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_RAM_PARK_GAIN").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-ram-slots"}, "N",
+        string_format("maximum number of parked conversations in RAM prompt cache (default: %d, 0 = unlimited)", params.cache_ram_slots),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("cache-ram-slots must be non-negative");
+            }
+            params.cache_ram_slots = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_RAM_SLOTS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-ram-headroom-mib"}, "N",
+        string_format("minimum live host/cgroup RAM headroom in MiB required before parking (default: %d, 0 = disabled)", params.cache_ram_headroom_mib),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("cache-ram-headroom-mib must be non-negative");
+            }
+            params.cache_ram_headroom_mib = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_RAM_HEADROOM_MIB").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-ram-park-checkpoints"}, "N",
+        string_format("max context checkpoints retained per parked conversation (default: %d, -1 = keep all, 0 = drop all)", params.cache_ram_park_checkpoints),
+        [](common_params & params, int value) {
+            params.cache_ram_park_checkpoints = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_RAM_PARK_CHECKPOINTS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-kvu", "--kv-unified"},
         {"-no-kvu", "--no-kv-unified"},
         "use single unified KV buffer shared across all sequences (default: enabled if number of slots is auto)",
