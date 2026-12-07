@@ -8354,7 +8354,9 @@ struct moe_hosted_state {
 
 #define MOE_GPU_FAST_MAX_ROWS 128
 static bool moe_gpu_fast_on() {
-    static const bool on = !getenv("GGML_CUDA_MOE_GPU_FAST") || atoi(getenv("GGML_CUDA_MOE_GPU_FAST")) != 0;
+    static const bool on = getenv("GGML_CUDA_MOE_GPU_FAST")
+        ? atoi(getenv("GGML_CUDA_MOE_GPU_FAST")) != 0
+        : moe_tp_on();
     return on;
 }
 // GGML_CUDA_MOE_TAIL_SKIP=R (--moe-tail-skip R; Strata's STRATA_ROUTE_TAIL_SKIP, the same rule; default 7 as Strata, 0
@@ -8527,7 +8529,14 @@ static int shexp_stream_mode() {
         if (!v || !*v) return 0;
         const int x = atoi(v);
         if (x == 0) return 0;
-        return x == 5 ? 5 : 4;
+        if (x == 5) {
+            if (!moe_gpu_fast_on()) {
+                fprintf(stderr, "[moe-cache] F3.3 SHEXP_STREAM=5 requires GPU_FAST=1; disabling (falling back to 0)\n");
+                return 0;
+            }
+            return 5;
+        }
+        return 4;
     }();
     return m;
 }
