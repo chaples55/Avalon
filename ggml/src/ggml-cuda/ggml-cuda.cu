@@ -4027,7 +4027,6 @@ bool ggml_cuda_host_copy_bounce(char * dst, size_t dpitch, const char * src, siz
     if (width == 0 || height == 0 || width * height <= ggml_cuda_host_copy_kernel_min ||
         !ggml_cuda_host_ptr_pageable(src)) {
         return false;
-        return false;
     }
     int device = 0;
     CUDA_CHECK(cudaGetDevice(&device));

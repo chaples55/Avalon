@@ -350,38 +350,6 @@ bool llama_tp_post_load(llama_model_base & model, llama_model_loader & ml,
 
     llama_hparams & hp = model.hparams;   // still FULL here
 
-    if (getenv("TP_DUMP")) {
-        FILE * df = fopen("/root/tp-test/full.tsv", "w");
-        if (df) {
-            fprintf(df, "K\t%u\n", hp.ssm_n_group);
-            fprintf(df, "V\t%u\n", hp.ssm_dt_rank);
-            fprintf(df, "S\t%u\n", hp.ssm_d_state);
-            fprintf(df, "FF\t%u\n", hp.n_ff_shexp);
-            fprintf(df, "HD\t%u\n", hp.n_embd_head_k(0));
-            fprintf(df, "NL\t%u\n", hp.n_layer());
-            for (uint32_t il = 0; il < hp.n_layer(); ++il) {
-                fprintf(df, "H\t%u\t%u\n", il, hp.n_head(il));
-            }
-            std::map<uint32_t, uint64_t> min_offs;
-            for (auto & [name, w] : ml.weights_map) {
-                auto it = min_offs.find(w.idx);
-                if (it == min_offs.end() || w.offs < it->second) min_offs[w.idx] = w.offs;
-            }
-            for (auto & [idx, off] : min_offs) {
-                fprintf(df, "D\t%u\t%lu\n", idx, (unsigned long) off);
-            }
-            for (auto & [name, w] : ml.weights_map) {
-                const ggml_tensor * t = w.tensor;
-                if (!t) continue;
-                fprintf(df, "T\t%s\t%u\t%lu\t%ld\t%ld\t%ld\t%ld\t%d\t%ld\t%ld\n",
-                        name.c_str(), w.idx, (unsigned long) w.offs,
-                        (long) t->ne[0], (long) t->ne[1], (long) t->ne[2], (long) t->ne[3],
-                        (int) t->type, (long) ggml_type_size(t->type), (long) ggml_blck_size(t->type));
-            }
-            fclose(df);
-        }
-    }
-
     const auto & tmap = llama_internal_get_tensor_map((const llama_model *) &model);
 
     // T4 shared host RAM: rank 0 publishes its host-backed routed-expert addresses; rank 1 points
@@ -502,27 +470,6 @@ bool llama_tp_post_load(llama_model_base & model, llama_model_loader & ml,
         }
     }
 
-    if (getenv("LLAMA_TP_DUMP")) {
-        FILE * df = fopen(("/root/tp-shapes-" + std::to_string(rank) + ".txt").c_str(), "w");
-        if (df) {
-            const auto & tmapd = llama_internal_get_tensor_map((const llama_model *) &model);
-            for (auto & [name, t] : tmapd) {
-                if (!t) continue;
-                std::string s(name);
-                if (!(s.find("blk.0.") == 0 || s.find("blk.1.") == 0 || s.find("blk.3.") == 0)) continue;
-                if (s.find("attn_q.") != std::string::npos || s.find("attn_k.") != std::string::npos ||
-                    s.find("attn_v.") != std::string::npos ||
-                    s.find("attn_output.") != std::string::npos ||
-                    s.find("_shexp.weight") != std::string::npos ||
-                    s.find("ssm_in_proj.") != std::string::npos ||
-                    s.find("ssm_out.") != std::string::npos || s.find("ssm_conv1d.") != std::string::npos) {
-                    fprintf(df, "%-36s ne=[%ld,%ld,%ld,%ld]\n", s.c_str(),
-                            (long) t->ne[0], (long) t->ne[1], (long) t->ne[2], (long) t->ne[3]);
-                }
-            }
-            fclose(df);
-        }
-    }
     return localize(hp, nranks, err);
 }
 

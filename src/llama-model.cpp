@@ -2075,7 +2075,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             throw std::runtime_error(format("tensor-parallel load failed: %s", tp_err.c_str()));
         }
         LLAMA_LOG_INFO("%s: tensor-parallel: rank %d of %d - heads %u/%u, gdn %u/%u, shexp %u\n",
-                __func__, params.tp_rank, params.tp_nranks, hparams.n_head(0), hparams.n_head_kv(0),
+                __func__, tp_rank_p, tp_nranks_p, hparams.n_head(0), hparams.n_head_kv(0),
                 hparams.ssm_n_group, hparams.ssm_dt_rank, hparams.n_ff_shexp);
 
         // Compact GPU model buffer(s) after in-place TP slicing so the freed ~1.3 GiB/card
