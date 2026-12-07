@@ -8752,6 +8752,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
     bool graph_evaluated_or_captured = false;
     cuda_ctx->split_wait_captured = false;
     cuda_ctx->moe_gpu_fast_captured = false;
+    cuda_ctx->moe_guest_only_captured = true;
     cuda_ctx->moe_nosplit_captured = false;
 
     // flag used to determine whether it is an integrated_gpu
@@ -9253,6 +9254,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             CUDA_CHECK(cudaStreamEndCapture(cuda_ctx->stream(), &graph->graph));
             graph->split_wait = cuda_ctx->split_wait_captured;
             graph->moe_gpu_fast = cuda_ctx->moe_gpu_fast_captured;
+            graph->moe_guest_only = cuda_ctx->moe_gpu_fast_captured && cuda_ctx->moe_guest_only_captured;
             graph->moe_nosplit = cuda_ctx->moe_nosplit_captured;
             ggml_cuda_moe_split_capture_end(cuda_ctx->device, graph);
             graph_evaluated_or_captured = true; // CUDA graph has been captured
@@ -9277,7 +9279,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         // Launch graph (EXPERT SPLIT: the other cards' graphs recorded with it first)
         ggml_cuda_moe_split_graph_launch(cuda_ctx->device, graph);
         if (graph->moe_gpu_fast) {
-            ggml_cuda_moe_hosted_prepare_graph(cuda_ctx->device, cuda_ctx->stream(), graph->moe_nosplit);
+            ggml_cuda_moe_hosted_prepare_graph(cuda_ctx->device, cuda_ctx->stream(), graph->moe_nosplit, graph->moe_guest_only);
         }
         CUDA_CHECK(cudaGraphLaunch(graph->instance, cuda_ctx->stream()));
         cuda_ctx->split_wait_queued |= graph->split_wait;

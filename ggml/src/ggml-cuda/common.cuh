@@ -1344,6 +1344,7 @@ struct ggml_cuda_graph {
     bool warmup_complete = false;
     bool split_wait = false;   // captured with a k_moe_split_wait (ggml_backend_cuda_context::split_wait_queued)
     bool moe_gpu_fast = false;
+    bool moe_guest_only = false;
     bool moe_nosplit = false;   // captured with the MOE_SPLIT kernels left out (adaptive variant)
     uint64_t uid = 0;
     int64_t last_used_time = 0;
@@ -1652,6 +1653,7 @@ struct ggml_backend_cuda_context {
     bool split_wait_queued = false;
     bool split_wait_captured = false;
     bool moe_gpu_fast_captured = false;
+    bool moe_guest_only_captured = false;
     bool moe_nosplit = false;            // the graph variant this compute call uses (key + capture)
     bool moe_nosplit_captured = false;   // the graph being captured left a layer's MOE_SPLIT kernels out
 

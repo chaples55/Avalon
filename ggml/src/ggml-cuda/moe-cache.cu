@@ -37,7 +37,7 @@ bool ggml_cuda_moe_hosted_wait(void * stream, void * event, int device) {
 void ggml_cuda_moe_split_capture_begin(int device, const void * owner) { (void) device; (void) owner; }
 void ggml_cuda_moe_split_capture_end(int device, const void * owner) { (void) device; (void) owner; }
 void ggml_cuda_moe_split_graph_launch(int device, const void * owner) { (void) device; (void) owner; }
-void ggml_cuda_moe_hosted_prepare_graph(int device, void * stream, bool nosplit) { (void) device; (void) stream; (void) nosplit; }
+void ggml_cuda_moe_hosted_prepare_graph(int device, void * stream, bool nosplit, bool guest_only) { (void) device; (void) stream; (void) nosplit; (void) guest_only; }
 bool ggml_cuda_moe_nosplit_variant(int device) { (void) device; return false; }
 
 void * ggml_cuda_host_rows_buffer(size_t bytes) {
@@ -248,6 +248,8 @@ struct moe_cache_pool {
     uint64_t version = 1;
     std::unordered_set<const void *> dirty_tensors;
     bool full_dirty = true;
+    const void * guest_tensor = nullptr;
+    bool guest_dirty = true;
     int lru_head = -1;
     int lru_tail = -1;
 
@@ -361,6 +363,7 @@ struct moe_cache_job {
     bool whole = false;                    // a packed layer laid out as the entry: one copy of bytes from source[0]
     size_t bytes = 0;                      // the entry
     bool rewarm = false;   // an entry lending evicted, restored: joins the LRU at its cold end
+    bool is_guest = false; // F3.2a: belongs to a guest (MTP blk.48) layer
     // SPLIT: a tensor of an expert moved to the GPU for the layer being computed; the last one of the expert
     // to arrive raises the layer's flag
     uint32_t * split_flag = nullptr;
@@ -690,6 +693,8 @@ struct moe_cache_device {
     bool worker_started = false;
     bool inflight = false;
     bool inflight_rewarm = false;   // the job in flight restores an entry (moe_cache_rewarm_feed_locked)
+    bool inflight_is_guest = false; // F3.2a: job in flight is for a guest layer
+    bool guest_fast_locked = false; // F3.2a: guest HIP graph executing; do not evict guest slots
     const void * inflight_source[MOE_ROLES] = {};
     size_t inflight_bytes[MOE_ROLES] = {};
     std::thread worker;
@@ -1656,8 +1661,12 @@ static inline void moe_cache_pool_mark_dirty(moe_cache_pool & pool, const void *
     pool.version++;
     if (tensor) {
         pool.dirty_tensors.insert(tensor);
+        if (pool.guest_tensor && tensor == pool.guest_tensor) {
+            pool.guest_dirty = true;
+        }
     } else {
         pool.full_dirty = true;
+        pool.guest_dirty = true;
     }
 }
 
@@ -2192,6 +2201,7 @@ static void moe_cache_worker(moe_cache_session * session, moe_cache_device * dev
         device->queued_bytes = j.bytes <= device->queued_bytes ? device->queued_bytes - j.bytes : 0;
         device->inflight = true;
         device->inflight_rewarm = j.rewarm;
+        device->inflight_is_guest = j.is_guest;
         for (int r = 0; r < MOE_ROLES; r++) {
             device->inflight_source[r] = j.source[r];
             device->inflight_bytes[r] = j.role_bytes[r];
@@ -2348,6 +2358,7 @@ static void moe_cache_worker(moe_cache_session * session, moe_cache_device * dev
         {
             std::lock_guard<std::mutex> lock(session->mu);
             device->inflight = false;
+            device->inflight_is_guest = false;
             for (int r = 0; r < MOE_ROLES; r++) {
                 device->inflight_source[r] = nullptr;
                 device->inflight_bytes[r] = 0;
@@ -5238,6 +5249,10 @@ static bool moe_cache_enqueue_locked(
                 candidate = pool.slots[candidate].next;
                 continue;
             }
+            if (device.guest_fast_locked && pool.guest_tensor && pool.slots[candidate].key.tensor == pool.guest_tensor) {
+                candidate = pool.slots[candidate].next;
+                continue;
+            }
             if (first_non_reader < 0) {
                 first_non_reader = candidate;
             }
@@ -5303,10 +5318,20 @@ static bool moe_cache_enqueue_locked(
         job.key = key;
         moe_cache_job_sources(*layer, pool, expert, job);
         job.rewarm = rewarm;
+        job.is_guest = layer->guest;
+        if (layer->guest && !pool.guest_tensor) {
+            pool.guest_tensor = key.tensor;
+        }
         job.arena_hold = hold;
         job.arena = hold >= 0 ? ar : nullptr;
         job.t_enqueued = ggml_time_us();
-        (pregate ? device.pregate_queue : device.queue).push_back(job);
+        if (pregate) {
+            device.pregate_queue.push_back(job);
+        } else if (job.is_guest) {
+            device.queue.push_front(job);
+        } else {
+            device.queue.push_back(job);
+        }
         device.queued_bytes += pool.expert_size;
     } catch (...) {
         moe_cache_slot_reset(pool, slot_index, true);
@@ -8280,6 +8305,8 @@ struct moe_hosted_state {
     double tl_tick_ns = 0;
     uint64_t shadow_version = 0;
     std::atomic<bool> gpu_fast_active{false};
+    std::atomic<bool> guest_fast_active{false};
+    bool guest_shadow_init = false;
     uint64_t fast_layers = 0;
     uint64_t slow_layers = 0;
     // GGML_CUDA_MOE_GPU_FAST_STATS: the slow layers of fast passes, by CPU rows the plan found (0: the shadow table was
@@ -8364,9 +8391,12 @@ static int moe_partial_hit_max() {
     static const int n = getenv("GGML_CUDA_MOE_PARTIAL_HIT") ? std::max(0, atoi(getenv("GGML_CUDA_MOE_PARTIAL_HIT"))) : 2;
     return n;
 }
+static int moe_guest_fast_mode() {
+    static const int m = getenv("GGML_CUDA_MOE_GUEST_FAST") ? atoi(getenv("GGML_CUDA_MOE_GUEST_FAST")) : 0;
+    return m;
+}
 static bool moe_guest_fast_on() {
-    static const bool on = getenv("GGML_CUDA_MOE_GUEST_FAST") && atoi(getenv("GGML_CUDA_MOE_GUEST_FAST")) != 0;
-    return on;
+    return moe_guest_fast_mode() != 0;
 }
 static bool moe_shadow_patch_on() {
     static const bool on = !getenv("GGML_CUDA_MOE_SHADOW_PATCH") || atoi(getenv("GGML_CUDA_MOE_SHADOW_PATCH")) != 0;
@@ -10616,8 +10646,10 @@ static int moe_hosted_plan(moe_hosted_state & st, moe_hosted_layer & layer, cons
             const auto it = device.layer_of.find(layer.gate_w->data);
             layer.layer_number = it != device.layer_of.end() ? it->second : -1;
         }
-        const bool fast_pass = st.gpu_fast_active.load(std::memory_order_acquire);
-        const bool defer = session.config.defer && (fast_pass || (device.main_first >= 0 &&
+        const bool main_fast_pass = st.gpu_fast_active.load(std::memory_order_acquire);
+        const bool guest_fast_pass = st.guest_fast_active.load(std::memory_order_acquire);
+        const bool fast_pass = main_fast_pass || guest_fast_pass;
+        const bool defer = session.config.defer && (main_fast_pass || (device.main_first >= 0 &&
             layer.layer_number >= device.main_first && layer.layer_number <= device.main_last));
         if (layer.layer_number == device.main_first && device.rewarm_armed) {
             device.rewarm_armed = false;
@@ -12390,6 +12422,83 @@ static void moe_fin_wait(const moe_hosted_state * st) {
 }
 
 static void moe_hosted_finish_fast_pass(moe_hosted_state & st) {
+    if (st.guest_fast_active.exchange(false, std::memory_order_acq_rel)) {
+        // F3.2a: lightweight synchronous finish for 1-layer MTP guest fast pass (no interference with main-model deferred queue)
+        moe_cache_session & session = *st.session;
+        moe_cache_device & device = *st.device;
+        std::vector<moe_hosted_layer *> glayers;
+        std::vector<int32_t> grows;
+        std::vector<int32_t> gids;
+        {
+            std::lock_guard<std::mutex> lock(st.mu);
+            for (const auto & lp : st.layers) {
+                moe_hosted_layer * layer = lp.get();
+                if (!layer || !layer->h_hit_ids) {
+                    continue;
+                }
+                const moe_cache_layer * cl = moe_cache_layer_of(device, layer->gate_w->data);
+                if (!cl || !cl->guest) {
+                    continue;
+                }
+                const int32_t rows = __atomic_exchange_n(&layer->h_hit_ids[0], 0, __ATOMIC_ACQ_REL);
+                if (rows <= 0 || rows > MOE_GPU_FAST_MAX_ROWS) {
+                    continue;
+                }
+                st.guest_fast_layers++;
+                glayers.push_back(layer);
+                grows.push_back(rows);
+                gids.insert(gids.end(), layer->h_hit_ids + 1, layer->h_hit_ids + 1 + rows);
+            }
+        }
+        bool wake_worker = false;
+        {
+            std::lock_guard<std::mutex> lock(session.mu);
+            device.guest_fast_locked = false;
+            size_t id_off = 0;
+            for (size_t li = 0; li < glayers.size(); li++) {
+                moe_hosted_layer * layer = glayers[li];
+                const int32_t rows = grows[li];
+                const int32_t * hit_ids = gids.data() + id_off;
+                id_off += rows;
+                moe_cache_pool * pool = nullptr;
+                if (!session.stopping && !session.dormant && !device.dead.load() &&
+                    layer->pool_index >= 0 && layer->pool_index < (int) device.pools.size()) {
+                    pool = device.pools[layer->pool_index].get();
+                    if (!pool || !pool->slab || pool->gpu_base != layer->base) {
+                        pool = nullptr;
+                    }
+                }
+                const void * key = layer->gate_w->data;
+                const int32_t * direct = nullptr;
+                int n_direct = 0;
+                if (pool) {
+                    const auto d = pool->direct.find(key);
+                    if (d != pool->direct.end()) {
+                        direct = d->second.data();
+                        n_direct = (int) d->second.size();
+                    }
+                }
+                for (int r = 0; r < rows; r++) {
+                    const int32_t expert = hit_ids[r];
+                    if (!pool || expert < 0 || expert >= layer->n_expert) {
+                        continue;
+                    }
+                    const int s = expert < n_direct ? direct[expert] : -1;
+                    if (s >= 0 && pool->slots[s].state == moe_cache_slot_state::valid) {
+                        moe_cache_lru_remove(*pool, s); moe_cache_lru_push_back(*pool, s);
+                        if (session.config.lfu && pool->slots[s].freq < (uint16_t) session.config.lfu_cap) {
+                            pool->slots[s].freq++;
+                        }
+                        device.hits++;
+                    }
+                }
+            }
+        }
+        if (wake_worker) {
+            session.cv.notify_all();
+        }
+        return;
+    }
     if (!st.gpu_fast_active.exchange(false, std::memory_order_acq_rel)) {
         return;
     }
@@ -12617,7 +12726,7 @@ static void moe_hosted_finish_stats(moe_hosted_state & st) {
     }
 }
 
-void ggml_cuda_moe_hosted_prepare_graph(int device, void * stream_ptr, bool nosplit) {
+void ggml_cuda_moe_hosted_prepare_graph(int device, void * stream_ptr, bool nosplit, bool guest_only) {
     moe_hosted_state * st = nullptr;
     bool all_nosplit = false;
     {
@@ -12639,6 +12748,121 @@ void ggml_cuda_moe_hosted_prepare_graph(int device, void * stream_ptr, bool nosp
         }
     }
     if (!st || !st->session || !st->device) {
+        return;
+    }
+    if (guest_only && moe_guest_fast_mode() == 2) {
+        // F3.2a: Independent MTP guest fast-path prepare — NEVER blocks on main-model (layers 0..47) fills or fin worker!
+        std::vector<moe_hosted_layer *> layers;
+        {
+            std::lock_guard<std::mutex> lock(st->mu);
+            layers.reserve(st->layers.size());
+            for (const auto & lp : st->layers) {
+                layers.push_back(lp.get());
+            }
+        }
+        struct sync_item { uint64_t src; uint64_t dst; int32_t len; };
+        struct patch_item { uint64_t dst; uint64_t val; };
+        std::vector<sync_item> dirty;
+        std::vector<patch_item> patches;
+        bool use_patch = moe_shadow_patch_on();
+        moe_cache_session & session = *st->session;
+        moe_cache_device & dev = *st->device;
+        {
+            std::unique_lock<std::mutex> lock(session.mu);
+            // Zero wait on fill worker: copying slots have state != valid (so d_exp_addr gets 0ULL cleanly),
+            // and guest_fast_locked prevents victim selection from evicting any valid guest slot while ctx_dft runs!
+            for (moe_hosted_layer * layer : layers) {
+                if (!layer || !layer->d_exp_addr || layer->pool_index < 0 || layer->pool_index >= (int) dev.pools.size()) {
+                    continue;
+                }
+                const moe_cache_layer * cl = moe_cache_layer_of(dev, layer->gate_w->data);
+                if (!cl || !cl->guest) {
+                    continue;
+                }
+                moe_cache_pool * pool = dev.pools[layer->pool_index].get();
+                if (pool && !pool->guest_tensor) {
+                    pool->guest_tensor = layer->gate_w->data;
+                }
+                const bool full_sync = !st->guest_shadow_init || !pool || pool->full_dirty;
+                const bool need = full_sync || pool->guest_dirty;
+                if (!need) {
+                    continue;
+                }
+                if (full_sync) {
+                    use_patch = false;
+                }
+                bool layer_changed = false;
+                if (!pool || !pool->slab || pool->gpu_base != layer->base || session.stopping || session.dormant || dev.dead.load()) {
+                    memset(layer->h_exp_addr, 0, (size_t) layer->n_expert * sizeof(uint64_t));
+                    use_patch = false;
+                    layer_changed = true;
+                } else {
+                    const int32_t * direct = nullptr;
+                    int n_direct = 0;
+                    const auto d = pool->direct.find(layer->gate_w->data);
+                    if (d != pool->direct.end()) {
+                        direct = d->second.data();
+                        n_direct = (int) d->second.size();
+                    }
+                    for (int64_t e = 0; e < layer->n_expert; e++) {
+                        uint64_t v = 0ULL;
+                        if (direct && e < n_direct && direct[e] >= 0 && pool->slots[direct[e]].state == moe_cache_slot_state::valid) {
+                            v = moe_cache_entry_addr(*pool, direct[e]);
+                        }
+                        if (layer->h_exp_addr[e] != v) {
+                            layer->h_exp_addr[e] = v;
+                            layer_changed = true;
+                            if (use_patch) {
+                                if (patches.size() < 64) {
+                                    patches.push_back({ (uint64_t) (uintptr_t) (layer->d_exp_addr + e), v });
+                                } else {
+                                    use_patch = false;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (pool) {
+                    pool->guest_dirty = false;
+                }
+                if (layer_changed || full_sync) {
+                    dirty.push_back({ (uint64_t) (uintptr_t) layer->m_exp_addr, (uint64_t) (uintptr_t) layer->d_exp_addr, (int32_t) layer->n_expert });
+                }
+            }
+            st->guest_shadow_init = true;
+            dev.guest_fast_locked = true;
+            st->guest_fast_active.store(true, std::memory_order_release);
+        }
+        if (use_patch && !patches.empty()) {
+            ggml_cuda_set_device(device);
+            cudaStream_t s = (cudaStream_t) stream_ptr;
+            moe_shadow_patch_batch pb = {};
+            pb.n = (int32_t) patches.size();
+            for (int k = 0; k < pb.n; k++) {
+                pb.dst[k] = patches[k].dst;
+                pb.val[k] = patches[k].val;
+            }
+            k_moe_shadow_patch<<<1, 64, 0, s>>>(pb);
+            CUDA_CHECK(cudaGetLastError());
+            st->patch_calls++;
+            st->patch_entries += (uint64_t) pb.n;
+        } else if (!dirty.empty()) {
+            ggml_cuda_set_device(device);
+            cudaStream_t s = (cudaStream_t) stream_ptr;
+            for (size_t off = 0; off < dirty.size(); off += 8) {
+                moe_shadow_sync_batch batch = {};
+                const int cnt = (int) std::min<size_t>(8, dirty.size() - off);
+                for (int k = 0; k < cnt; k++) {
+                    batch.src[k] = dirty[off + k].src;
+                    batch.dst[k] = dirty[off + k].dst;
+                    batch.len[k] = dirty[off + k].len;
+                }
+                k_moe_shadow_sync<<<cnt, 256, 0, s>>>(batch);
+            }
+            CUDA_CHECK(cudaGetLastError());
+            st->sync_calls++;
+            st->sync_layers += dirty.size();
+        }
         return;
     }
     moe_fin_wait(st);   // the last pass's accounting (it admits the deferred experts this function clears)
@@ -12716,7 +12940,7 @@ void ggml_cuda_moe_hosted_prepare_graph(int device, void * stream_ptr, bool nosp
                 }
                 const moe_cache_layer * cl = moe_cache_layer_of(dev, layer->gate_w->data);
                 const bool is_guest = (cl && cl->guest) || (dev.main_last >= 0 && layer->layer_number > dev.main_last);
-                if (is_guest && !moe_guest_fast_on()) {
+                if (is_guest && moe_guest_fast_mode() != 1) {
                     continue;
                 }
                 moe_cache_pool * pool = dev.pools[layer->pool_index].get();
@@ -15610,6 +15834,9 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
                           st->session->config.defer;
     if (gpu_fast) {
         ctx.moe_gpu_fast_captured = true;
+        if (!is_guest) {
+            ctx.moe_guest_only_captured = false;
+        }
     }
     const bool nosplit_here = gpu_fast && !is_guest && ctx.moe_nosplit;
     if (nosplit_here) {
