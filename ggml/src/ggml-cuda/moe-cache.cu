@@ -12402,9 +12402,9 @@ static bool moe_finish_async_on() {
     static const bool on = !getenv("GGML_CUDA_MOE_FINISH_ASYNC") || atoi(getenv("GGML_CUDA_MOE_FINISH_ASYNC")) != 0;
     return on;
 }
-static std::mutex              g_fin_mu;
-static std::condition_variable g_fin_cv;
 // never freed: the worker is detached and may outlive static destruction at exit
+static std::mutex &              g_fin_mu = *new std::mutex();
+static std::condition_variable & g_fin_cv = *new std::condition_variable();
 static std::deque<moe_fin_job> & moe_fin_queue() {
     static auto * q = new std::deque<moe_fin_job>();
     return *q;
