@@ -338,11 +338,18 @@ static void ggml_cuda_oom_report(int device, const char * who, size_t need, size
     ggml_cuda_set_device(device);
 }
 
-// DIAGNOSTIC GGML_CUDA_OOM_INJECT=N: the N-th new buffer of each device's pool fails once, to exercise the path above
+// DIAGNOSTIC GGML_CUDA_OOM_INJECT=N: the N-th new buffer of each device's pool after its spare is held fails once, to
+// exercise the path above
 static bool ggml_cuda_oom_injected(int device) {
     static const long long at = getenv("GGML_CUDA_OOM_INJECT") ? atoll(getenv("GGML_CUDA_OOM_INJECT")) : 0;
     if (at <= 0 || device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
         return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_oom_spare_mu);
+        if (!g_oom_spare_asked[device]) {
+            return false;
+        }
     }
     static std::atomic<long long> n_new[GGML_CUDA_MAX_DEVICES];
     if (n_new[device].fetch_add(1) + 1 != at) {
